@@ -5,6 +5,7 @@ import android.content.Intent
 import android.util.Log
 import com.example.BuildConfig
 import com.google.firebase.FirebaseApp
+import com.google.firebase.FirebaseOptions
 import com.google.firebase.appcheck.FirebaseAppCheck
 import com.google.firebase.appcheck.debug.DebugAppCheckProviderFactory
 import com.google.firebase.appcheck.recaptcha.RecaptchaAppCheckProviderFactory
@@ -16,17 +17,67 @@ private const val DEBUG_STORE_PREFIX = "com.google.firebase.appcheck.debug.store
 private const val DEBUG_SECRET_KEY = "com.google.firebase.appcheck.debug.DEBUG_SECRET"
 private const val RECAPTCHA_SITE_KEY_RES = "recaptcha_site_key"
 
+private fun readStringResource(context: Context, name: String): String? {
+    val pkgCandidates = listOf(context.packageName, "com.example").distinct()
+    for (pkg in pkgCandidates) {
+        val id = context.resources.getIdentifier(name, "string", pkg)
+        if (id != 0) {
+            val value = context.getString(id)
+            if (value.isNotBlank()) return value
+        }
+    }
+    return null
+}
+
+fun ensureFirebaseInitialized(context: Context): FirebaseApp? {
+    val appContext = context.applicationContext ?: context
+    FirebaseApp.getApps(appContext).firstOrNull()?.let { return it }
+
+    // 1. Standard initialization from generated google-services.json resources
+    FirebaseApp.initializeApp(appContext)?.let { return it }
+
+    // 2. Fallback: explicitly build FirebaseOptions from generated string resources
+    // in case StringResourceValueReader failed to resolve across namespace/applicationId
+    val appId = readStringResource(appContext, "google_app_id")
+    val apiKey = readStringResource(appContext, "google_api_key")
+    val projectId = readStringResource(appContext, "project_id")
+    if (!appId.isNullOrBlank() && !apiKey.isNullOrBlank()) {
+        val builder = FirebaseOptions.Builder()
+            .setApplicationId(appId)
+            .setApiKey(apiKey)
+        if (!projectId.isNullOrBlank()) {
+            builder.setProjectId(projectId)
+        }
+        readStringResource(appContext, "gcm_defaultSenderId")?.let {
+            builder.setGcmSenderId(it)
+        }
+        readStringResource(appContext, "google_storage_bucket")?.let {
+            builder.setStorageBucket(it)
+        }
+        Log.d(TAG, "Initializing FirebaseApp explicitly from packaged string resources.")
+        return FirebaseApp.initializeApp(appContext, builder.build())
+    }
+
+    Log.e(
+        TAG,
+        "FirebaseApp could not be initialized: google_app_id/google_api_key missing from APK resources. Ensure app/google-services.json is present during build."
+    )
+    return null
+}
+
 fun configureAppCheck(context: Context, intent: Intent?) {
     try {
-        if (FirebaseApp.getApps(context).isEmpty()) {
-            FirebaseApp.initializeApp(context)
+        val app = ensureFirebaseInitialized(context)
+        if (app == null) {
+            Log.e(TAG, "Skipping App Check setup because FirebaseApp is not initialized.")
+            return
         }
 
         if (BuildConfig.DEBUG) {
             val debugToken = intent?.getStringExtra(DEBUG_TOKEN_EXTRA)
 
             if (!debugToken.isNullOrEmpty()) {
-                val persistenceKey = FirebaseApp.getInstance().persistenceKey
+                val persistenceKey = app.persistenceKey
                 val prefs = context.getSharedPreferences(
                     "$DEBUG_STORE_PREFIX$persistenceKey",
                     Context.MODE_PRIVATE
@@ -46,23 +97,14 @@ fun configureAppCheck(context: Context, intent: Intent?) {
             )
             Log.d(TAG, "DebugAppCheckProviderFactory installed.")
         } else {
-            val resId = context.resources.getIdentifier(
-                RECAPTCHA_SITE_KEY_RES,
-                "string",
-                context.packageName
-            )
-            if (resId != 0) {
-                val siteKey = context.getString(resId)
-                if (siteKey.isNotBlank()) {
-                    FirebaseAppCheck.getInstance().installAppCheckProviderFactory(
-                        RecaptchaAppCheckProviderFactory.getInstance(siteKey)
-                    )
-                    Log.d(TAG, "RecaptchaAppCheckProviderFactory installed.")
-                } else {
-                    Log.e(TAG, "recaptcha_site_key resource string is blank.")
-                }
+            val siteKey = readStringResource(context, RECAPTCHA_SITE_KEY_RES)
+            if (!siteKey.isNullOrBlank()) {
+                FirebaseAppCheck.getInstance().installAppCheckProviderFactory(
+                    RecaptchaAppCheckProviderFactory.getInstance(siteKey)
+                )
+                Log.d(TAG, "RecaptchaAppCheckProviderFactory installed.")
             } else {
-                Log.e(TAG, "recaptcha_site_key string resource not found in package.")
+                Log.e(TAG, "recaptcha_site_key string resource not found or blank.")
             }
         }
     } catch (e: Exception) {

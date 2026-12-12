@@ -27,23 +27,60 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Restore debug keystore
+      - name: Verify or restore app/google-services.json
+        env:
+          GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
         run: |
-          if [ -f debug.keystore.base64 ]; then
-            base64 -d debug.keystore.base64 > debug.keystore
-          else
-            keytool -genkey -v -keystore debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+          if [ -n "$GOOGLE_SERVICES_JSON" ]; then
+            printf '%s' "$GOOGLE_SERVICES_JSON" > app/google-services.json
+          elif [ ! -f app/google-services.json ] && [ -f google-services.json ]; then
+            cp google-services.json app/google-services.json
+          fi
+
+          if [ ! -f app/google-services.json ]; then
+            echo "ERROR: app/google-services.json is missing! Upload google-services.json into the app/ folder (or add GOOGLE_SERVICES_JSON in GitHub Secrets)."
+            exit 1
+          fi
+
+          if ! grep -q "com.aistudio.quietrelay.mzkpqr" app/google-services.json; then
+            echo "ERROR: app/google-services.json does not contain package com.aistudio.quietrelay.mzkpqr! Download google-services.json for com.aistudio.quietrelay.mzkpqr from Firebase Console."
+            exit 1
+          fi
+
+      - name: Prepare release signing keystore
+        run: |
+          if [ ! -f my-upload-key.jks ]; then
+            keytool -genkey -v \
+              -keystore my-upload-key.jks \
+              -storepass android \
+              -alias upload \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=QuietRelay,O=QuietRelay,C=US"
           fi
 
       - name: Grant execute permission for gradlew
         run: chmod +x ./gradlew
 
-      - name: Build Debug APK
-        run: ./gradlew :app:assembleDebug --stacktrace
+      - name: Build Release APK
+        env:
+          KEYSTORE_PATH: ${{ github.workspace }}/my-upload-key.jks
+          STORE_PASSWORD: android
+          KEY_PASSWORD: android
+        run: ./gradlew :app:assembleRelease --stacktrace
+
+      - name: Verify Firebase config was bundled into APK
+        run: |
+          if ! grep -q "google_app_id" app/build/generated/res/processReleaseGoogleServices/values/values.xml; then
+            echo "ERROR: google_app_id was not generated into APK resources!"
+            exit 1
+          fi
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: QuietRelay-debug-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+          name: QuietRelay-release-apk
+          path: app/build/outputs/apk/release/app-release.apk
           if-no-files-found: error
