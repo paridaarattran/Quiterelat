@@ -6,6 +6,7 @@ import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
@@ -30,6 +31,11 @@ class SettingsDataStore(private val context: Context) {
         val AUTO_ANSWER_CALLS = booleanPreferencesKey("auto_answer_calls")
         val AUTO_ANSWER_DELAY_SEC = intPreferencesKey("auto_answer_delay_sec")
         val AUTO_ANSWER_SIM_FILTER = stringPreferencesKey("auto_answer_sim_filter")
+        val CLOUD_AI_PHONE_NUMBER = stringPreferencesKey("cloud_ai_phone_number")
+        val CLOUD_FORWARDING_CONDITION = stringPreferencesKey("cloud_forwarding_condition")
+        val CLOUD_SERVER_URL = stringPreferencesKey("cloud_server_url")
+        val CLOUD_SYNC_SECRET = stringPreferencesKey("cloud_sync_secret")
+        val LAST_CLOUD_SYNC_TS = longPreferencesKey("last_cloud_sync_ts")
         val CACHED_OPENING_GREETING = stringPreferencesKey("cached_opening_greeting")
         val CACHED_CLOSING_REPLY = stringPreferencesKey("cached_closing_reply")
         val CACHED_CALL_KIT_FINGERPRINT = stringPreferencesKey("cached_call_kit_fingerprint")
@@ -58,6 +64,10 @@ class SettingsDataStore(private val context: Context) {
         val simFilterName = prefs[Keys.AUTO_ANSWER_SIM_FILTER] ?: AutoAnswerSimFilter.BOTH_SIMS.name
         val simFilter = AutoAnswerSimFilter.entries.firstOrNull { it.name == simFilterName }
             ?: AutoAnswerSimFilter.BOTH_SIMS
+        val forwardCondName = prefs[Keys.CLOUD_FORWARDING_CONDITION]
+            ?: CallForwardingCondition.WHEN_UNANSWERED.name
+        val forwardCond = CallForwardingCondition.entries.firstOrNull { it.name == forwardCondName }
+            ?: CallForwardingCondition.WHEN_UNANSWERED
 
         AssistantSettings(
             isBusyShieldActive = prefs[Keys.IS_SHIELD_ACTIVE] ?: false,
@@ -71,6 +81,11 @@ class SettingsDataStore(private val context: Context) {
             autoAnswerUnansweredCalls = prefs[Keys.AUTO_ANSWER_CALLS] ?: true,
             autoAnswerDelaySeconds = prefs[Keys.AUTO_ANSWER_DELAY_SEC] ?: 10,
             autoAnswerSimFilter = simFilter,
+            cloudAiPhoneNumber = prefs[Keys.CLOUD_AI_PHONE_NUMBER] ?: "",
+            cloudForwardingCondition = forwardCond,
+            cloudServerUrl = prefs[Keys.CLOUD_SERVER_URL] ?: "",
+            cloudSyncSecret = prefs[Keys.CLOUD_SYNC_SECRET] ?: "",
+            lastCloudSyncTimestamp = prefs[Keys.LAST_CLOUD_SYNC_TS] ?: 0L,
             cachedOpeningGreeting = prefs[Keys.CACHED_OPENING_GREETING] ?: "",
             cachedClosingReply = prefs[Keys.CACHED_CLOSING_REPLY] ?: "",
             cachedCallKitFingerprint = prefs[Keys.CACHED_CALL_KIT_FINGERPRINT] ?: "",
@@ -133,6 +148,26 @@ class SettingsDataStore(private val context: Context) {
 
     suspend fun setAutoAnswerSimFilter(filter: AutoAnswerSimFilter) {
         context.quietRelayDataStore.edit { it[Keys.AUTO_ANSWER_SIM_FILTER] = filter.name }
+    }
+
+    suspend fun saveCloudForwardingConfig(
+        phoneNumber: String,
+        serverUrl: String,
+        syncSecret: String
+    ) {
+        context.quietRelayDataStore.edit { prefs ->
+            prefs[Keys.CLOUD_AI_PHONE_NUMBER] = phoneNumber.trim()
+            prefs[Keys.CLOUD_SERVER_URL] = serverUrl.trim().trimEnd('/')
+            prefs[Keys.CLOUD_SYNC_SECRET] = syncSecret.trim()
+        }
+    }
+
+    suspend fun setCloudForwardingCondition(condition: CallForwardingCondition) {
+        context.quietRelayDataStore.edit { it[Keys.CLOUD_FORWARDING_CONDITION] = condition.name }
+    }
+
+    suspend fun setLastCloudSyncTimestamp(timestamp: Long) {
+        context.quietRelayDataStore.edit { it[Keys.LAST_CLOUD_SYNC_TS] = timestamp }
     }
 
     suspend fun saveCachedOfflineCallKit(

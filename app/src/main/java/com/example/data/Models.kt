@@ -176,6 +176,43 @@ enum class AutoAnswerSimFilter(
     SIM_2_ONLY("SIM 2 Only", "SIM 2")
 }
 
+enum class CallForwardingCondition(
+    val label: String,
+    val shortLabel: String,
+    val mmiPrefix: String,
+    val cancelCode: String,
+    val description: String
+) {
+    WHEN_UNANSWERED(
+        label = "When Unanswered (*61*)",
+        shortLabel = "Unanswered",
+        mmiPrefix = "*61*",
+        cancelCode = "##61#",
+        description = "Phone rings normally; if you don't pick up, carrier forwards to Cloud AI."
+    ),
+    WHEN_BUSY(
+        label = "When Busy / Declined (*67*)",
+        shortLabel = "When Busy",
+        mmiPrefix = "*67*",
+        cancelCode = "##67#",
+        description = "Forwards immediately when you decline a call or are on another call."
+    ),
+    WHEN_UNREACHABLE(
+        label = "When Unreachable (*62*)",
+        shortLabel = "Unreachable",
+        mmiPrefix = "*62*",
+        cancelCode = "##62#",
+        description = "Forwards when your phone is switched off or out of signal."
+    ),
+    ALL_CALLS(
+        label = "All Incoming Calls (*21*)",
+        shortLabel = "All Calls",
+        mmiPrefix = "*21*",
+        cancelCode = "##21#",
+        description = "Sends every incoming call directly to Cloud AI while you're busy."
+    )
+}
+
 data class OfflineCallKit(
     val openingGreeting: String,
     val closingConfirmation: String
@@ -193,6 +230,11 @@ data class AssistantSettings(
     val autoAnswerUnansweredCalls: Boolean = true,
     val autoAnswerDelaySeconds: Int = 10,
     val autoAnswerSimFilter: AutoAnswerSimFilter = AutoAnswerSimFilter.BOTH_SIMS,
+    val cloudAiPhoneNumber: String = "",
+    val cloudForwardingCondition: CallForwardingCondition = CallForwardingCondition.WHEN_UNANSWERED,
+    val cloudServerUrl: String = "",
+    val cloudSyncSecret: String = "",
+    val lastCloudSyncTimestamp: Long = 0L,
     val cachedOpeningGreeting: String = "",
     val cachedClosingReply: String = "",
     val cachedCallKitFingerprint: String = "",
@@ -219,6 +261,9 @@ data class AssistantSettings(
         get() = cachedOpeningGreeting.isNotBlank() &&
             cachedClosingReply.isNotBlank() &&
             cachedCallKitFingerprint == callKitFingerprint
+
+    val isCloudForwardingConfigured: Boolean
+        get() = cloudAiPhoneNumber.any { it.isDigit() }
 }
 
 data class CallTranscriptLine(

@@ -60,9 +60,11 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import com.example.data.AssistantSettings
 import com.example.data.AutoAnswerSimFilter
+import com.example.data.CallForwardingCondition
 import com.example.data.VipContactEntity
 import com.example.data.VoiceStyle
 import com.example.service.SystemAccessStatus
+import com.example.ui.components.CloudCallForwardingCard
 import com.example.ui.components.LanguagePillButton
 import com.example.ui.components.SectionHeader
 
@@ -81,6 +83,13 @@ fun RulesAndVipsScreen(
     onSetAutoAnswerSimFilter: (AutoAnswerSimFilter) -> Unit,
     isSyncingOfflineCallKit: Boolean,
     onRefreshOfflineCallKit: () -> Unit,
+    isCloudSyncing: Boolean,
+    cloudSyncStatus: String?,
+    onSetCloudForwardingCondition: (CallForwardingCondition) -> Unit,
+    onSaveCloudForwardingConfig: (String, String, String) -> Unit,
+    onTestCloudServer: (String) -> Unit,
+    onSyncCloudCallsNow: () -> Unit,
+    onShowMessage: (String) -> Unit,
     onSetRepeatCallBreakthrough: (Boolean) -> Unit,
     onSetEscalateUrgentAlerts: (Boolean) -> Unit,
     onSetIncludeAiSignature: (Boolean) -> Unit,
@@ -230,6 +239,20 @@ fun RulesAndVipsScreen(
                         )
                     }
                 }
+            }
+
+            // Cloud AI Call Forwarding Card (Caller hears AI 100% clearly directly on the phone line)
+            item {
+                CloudCallForwardingCard(
+                    settings = settings,
+                    isCloudSyncing = isCloudSyncing,
+                    cloudSyncStatus = cloudSyncStatus,
+                    onSelectCondition = onSetCloudForwardingCondition,
+                    onSaveConfig = onSaveCloudForwardingConfig,
+                    onTestServer = onTestCloudServer,
+                    onSyncCallsNow = onSyncCloudCallsNow,
+                    onShowMessage = onShowMessage
+                )
             }
 
             // Automation Rules Card

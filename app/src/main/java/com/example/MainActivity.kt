@@ -137,6 +137,8 @@ private fun QuietRelayApp(viewModel: QuietRelayViewModel) {
     val voiceGreetingPreview by viewModel.voiceGreetingPreview.collectAsStateWithLifecycle()
     val isGeneratingGreeting by viewModel.isGeneratingGreeting.collectAsStateWithLifecycle()
     val isSyncingOfflineCallKit by viewModel.isSyncingOfflineCallKit.collectAsStateWithLifecycle()
+    val isCloudSyncing by viewModel.isCloudSyncing.collectAsStateWithLifecycle()
+    val cloudSyncStatus by viewModel.cloudSyncStatus.collectAsStateWithLifecycle()
     val callReceptionistState by viewModel.callReceptionistState.collectAsStateWithLifecycle()
 
     var currentTab by rememberSaveable { mutableStateOf(QuietRelayTab.SHIELD) }
@@ -150,6 +152,7 @@ private fun QuietRelayApp(viewModel: QuietRelayViewModel) {
             if (event == Lifecycle.Event.ON_RESUME) {
                 viewModel.refreshSystemAccess()
                 DualSimCallMonitor.ensureStarted(context)
+                viewModel.syncCloudCallsNow(silent = true)
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -457,6 +460,13 @@ private fun QuietRelayApp(viewModel: QuietRelayViewModel) {
                             onSetAutoAnswerSimFilter = viewModel::setAutoAnswerSimFilter,
                             isSyncingOfflineCallKit = isSyncingOfflineCallKit,
                             onRefreshOfflineCallKit = viewModel::refreshOfflineCallKit,
+                            isCloudSyncing = isCloudSyncing,
+                            cloudSyncStatus = cloudSyncStatus,
+                            onSetCloudForwardingCondition = viewModel::setCloudForwardingCondition,
+                            onSaveCloudForwardingConfig = viewModel::saveCloudForwardingConfig,
+                            onTestCloudServer = viewModel::testCloudServerConnection,
+                            onSyncCloudCallsNow = { viewModel.syncCloudCallsNow(silent = false) },
+                            onShowMessage = viewModel::showMessage,
                             onSetRepeatCallBreakthrough = viewModel::setRepeatCallBreakthrough,
                             onSetEscalateUrgentAlerts = viewModel::setEscalateUrgentAlerts,
                             onSetIncludeAiSignature = viewModel::setIncludeAiSignature,

@@ -9,6 +9,7 @@ import com.example.data.AssistantLanguage
 import com.example.data.AssistantSettings
 import com.example.data.AutoAnswerSimFilter
 import com.example.data.BusyMode
+import com.example.data.CallForwardingCondition
 import com.example.data.CallerIntentAnalysis
 import com.example.data.InteractionAction
 import com.example.data.InteractionChannel
@@ -20,7 +21,9 @@ import com.example.data.VoiceChatTurn
 import com.example.data.VoiceOptionItem
 import com.example.data.VoiceStyle
 import com.example.service.CallReceptionistSessionState
+import com.example.service.CloudCallForwardingManager
 import com.example.service.DualSimCallMonitor
+import com.example.service.NotificationHelper
 import com.example.service.QuietRelayCallReceptionistCoordinator
 import com.example.service.SystemAccessChecker
 import com.example.service.SystemAccessStatus
@@ -107,8 +110,16 @@ class QuietRelayViewModel(application: Application) : AndroidViewModel(applicati
     private val _isSyncingOfflineCallKit = MutableStateFlow(false)
     val isSyncingOfflineCallKit: StateFlow<Boolean> = _isSyncingOfflineCallKit.asStateFlow()
 
+    private val _isCloudSyncing = MutableStateFlow(false)
+    val isCloudSyncing: StateFlow<Boolean> = _isCloudSyncing.asStateFlow()
+
+    private val _cloudSyncStatus = MutableStateFlow<String?>(null)
+    val cloudSyncStatus: StateFlow<String?> = _cloudSyncStatus.asStateFlow()
+
     private var offlineKitSyncJob: Job? = null
+    private var cloudConfigPushJob: Job? = null
     private var lastSyncedKitFingerprint: String? = null
+    private var lastPushedCloudConfigFingerprint: String? = null
 
     init {
         viewModelScope.launch {
@@ -121,6 +132,23 @@ class QuietRelayViewModel(application: Application) : AndroidViewModel(applicati
                 ) {
                     scheduleOfflineCallKitSync(latest, force = false)
                 }
+                val cloudFp = "${latest.isBusyShieldActive}|$fp|${latest.cloudServerUrl}|${latest.cloudSyncSecret}"
+                if (latest.cloudServerUrl.isNotBlank() && lastPushedCloudConfigFingerprint != cloudFp) {
+                    lastPushedCloudConfigFingerprint = cloudFp
+                    scheduleCloudConfigPush(latest)
+                }
+            }
+        }
+    }
+
+    private fun scheduleCloudConfigPush(targetSettings: AssistantSettings) {
+        cloudConfigPushJob?.cancel()
+        cloudConfigPushJob = viewModelScope.launch {
+            delay(800L)
+            if (!DualSimCallMonitor.isInternetAvailable(getApplication())) return@launch
+            val result = CloudCallForwardingManager.pushSettingsToCloud(targetSettings)
+            result.onSuccess { msg ->
+                _cloudSyncStatus.value = msg
             }
         }
     }
@@ -328,6 +356,129 @@ class QuietRelayViewModel(application: Application) : AndroidViewModel(applicati
         viewModelScope.launch {
             repository.settingsStore.setAutoAnswerSimFilter(filter)
             _snackbarMessage.value = "AI auto-pickup set to ${filter.label}"
+        }
+    }
+
+    fun setCloudForwardingCondition(condition: CallForwardingCondition) {
+        viewModelScope.launch {
+            repository.settingsStore.setCloudForwardingCondition(condition)
+        }
+    }
+
+    fun saveCloudForwardingConfig(phoneNumber: String, serverUrl: String, syncSecret: String) {
+        viewModelScope.launch {
+            repository.settingsStore.saveCloudForwardingConfig(phoneNumber, serverUrl, syncSecret)
+            val updated = repository.getCurrentSettings()
+            if (updated.cloudServerUrl.isNotBlank()) {
+                _isCloudSyncing.value = true
+                try {
+                    val pushResult = CloudCallForwardingManager.pushSettingsToCloud(updated)
+                    pushResult.onSuccess { msg ->
+                        _cloudSyncStatus.value = msg
+                        _snackbarMessage.value = msg
+                    }.onFailure { err ->
+                        val msg = err.localizedMessage ?: "Saved locally; server sync failed."
+                        _cloudSyncStatus.value = msg
+                        _snackbarMessage.value = msg
+                    }
+                } finally {
+                    _isCloudSyncing.value = false
+                }
+            } else {
+                _snackbarMessage.value = "Cloud AI phone number saved"
+            }
+        }
+    }
+
+    fun testCloudServerConnection(serverUrl: String) {
+        viewModelScope.launch {
+            _isCloudSyncing.value = true
+            try {
+                val res = CloudCallForwardingManager.testServerHealth(serverUrl)
+                res.onSuccess { msg ->
+                    _cloudSyncStatus.value = msg
+                    _snackbarMessage.value = "Cloud Voice Server $msg"
+                }.onFailure { err ->
+                    val msg = err.localizedMessage ?: "Unable to reach Cloud Voice Server"
+                    _cloudSyncStatus.value = msg
+                    _snackbarMessage.value = msg
+                }
+            } finally {
+                _isCloudSyncing.value = false
+            }
+        }
+    }
+
+    fun syncCloudCallsNow(silent: Boolean = false) {
+        viewModelScope.launch {
+            val currentSettings = repository.getCurrentSettings()
+            if (currentSettings.cloudServerUrl.isBlank()) {
+                if (!silent) _snackbarMessage.value = "Enter your Cloud Voice Server URL first"
+                return@launch
+            }
+            if (!DualSimCallMonitor.isInternetAvailable(getApplication())) {
+                if (!silent) _snackbarMessage.value = "No internet connection to sync cloud calls"
+                return@launch
+            }
+            if (!silent) _isCloudSyncing.value = true
+            try {
+                val result = CloudCallForwardingManager.fetchCloudCallReports(currentSettings)
+                result.onSuccess { reports ->
+                    if (reports.isNotEmpty()) {
+                        var maxTs = currentSettings.lastCloudSyncTimestamp
+                        for (report in reports) {
+                            if (report.timestamp > maxTs) maxTs = report.timestamp
+                            repository.insertLog(
+                                InteractionLogEntity(
+                                    senderName = report.callerName,
+                                    contactIdentifier = report.callerNumber,
+                                    channel = InteractionChannel.CALL.name,
+                                    sourceApp = "Cloud AI Call (${report.languageName})",
+                                    incomingContent = report.transcript.ifBlank { report.callPurpose },
+                                    intentCategory = report.intentCategory.name,
+                                    urgencyScore = report.urgencyScore,
+                                    intentSummary = "Purpose: ${report.callPurpose}",
+                                    replySent = report.lastAiReply,
+                                    alternateRepliesJoined = "",
+                                    actionTaken = if (report.shouldEscalate) {
+                                        InteractionAction.ESCALATED.name
+                                    } else {
+                                        InteractionAction.AI_ANSWERED_CALL.name
+                                    },
+                                    busyModeUsed = currentSettings.activeMode.title,
+                                    isEscalated = report.shouldEscalate,
+                                    isSimulated = false
+                                )
+                            )
+                            NotificationHelper.notifyCallPurposeReport(
+                                context = getApplication(),
+                                callerName = report.callerName,
+                                phoneNumber = report.callerNumber,
+                                headline = report.notificationHeadline,
+                                callPurpose = report.callPurpose,
+                                languageName = report.languageName,
+                                urgencyScore = report.urgencyScore,
+                                isUrgent = report.shouldEscalate
+                            )
+                        }
+                        repository.settingsStore.setLastCloudSyncTimestamp(maxTs)
+                        val msg = "Synced ${reports.size} Cloud AI call report(s)"
+                        _cloudSyncStatus.value = msg
+                        if (!silent) _snackbarMessage.value = msg
+                    } else if (!silent) {
+                        _cloudSyncStatus.value = "Up to date • No new cloud calls"
+                        _snackbarMessage.value = "No new Cloud AI calls yet"
+                    }
+                }.onFailure { err ->
+                    if (!silent) {
+                        val msg = err.localizedMessage ?: "Could not fetch cloud calls"
+                        _cloudSyncStatus.value = msg
+                        _snackbarMessage.value = msg
+                    }
+                }
+            } finally {
+                if (!silent) _isCloudSyncing.value = false
+            }
         }
     }
 
