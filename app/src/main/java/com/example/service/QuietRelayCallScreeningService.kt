@@ -111,11 +111,36 @@ class QuietRelayCallScreeningService : CallScreeningService() {
             // so it automatically picks up after the configured delay and learns why they called.
             val access = SystemAccessChecker.checkStatus(applicationContext)
             if (settings.autoAnswerUnansweredCalls && access.answerCallsGranted && access.readPhoneStateGranted) {
-                QuietRelayCallReceptionistCoordinator.onRealCallRinging(
+                DualSimCallMonitor.ensureStarted(applicationContext)
+                val simLabel = try {
+                    val telecom = getSystemService(android.telecom.TelecomManager::class.java)
+                    val accountHandle = callDetails.accountHandle
+                    if (telecom != null && accountHandle != null) {
+                        telecom.getPhoneAccount(accountHandle)?.label?.toString()?.trim()?.takeIf { it.isNotBlank() }
+                    } else {
+                        null
+                    }
+                } catch (_: Exception) {
+                    null
+                }
+                val slotIdx = DualSimCallMonitor.resolveSimSlotIndex(
                     context = applicationContext,
-                    incomingNumber = phoneNumber,
-                    callerDisplayName = callerDisplayName
+                    subscriptionId = null,
+                    simLabel = simLabel
                 )
+                val excludedBySimFilter = when (settings.autoAnswerSimFilter) {
+                    com.example.data.AutoAnswerSimFilter.BOTH_SIMS -> false
+                    com.example.data.AutoAnswerSimFilter.SIM_1_ONLY -> slotIdx == 1
+                    com.example.data.AutoAnswerSimFilter.SIM_2_ONLY -> slotIdx == 0
+                }
+                if (!excludedBySimFilter) {
+                    QuietRelayCallReceptionistCoordinator.onRealCallRinging(
+                        context = applicationContext,
+                        incomingNumber = phoneNumber,
+                        callerDisplayName = callerDisplayName,
+                        simLabel = simLabel
+                    )
+                }
                 respondToCall(callDetails, CallResponse.Builder().build())
                 return@launch
             }

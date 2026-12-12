@@ -7,6 +7,7 @@ import androidx.lifecycle.viewModelScope
 import com.example.ai.QuietRelayAiEngine
 import com.example.data.AssistantLanguage
 import com.example.data.AssistantSettings
+import com.example.data.AutoAnswerSimFilter
 import com.example.data.BusyMode
 import com.example.data.CallerIntentAnalysis
 import com.example.data.InteractionAction
@@ -19,12 +20,15 @@ import com.example.data.VoiceChatTurn
 import com.example.data.VoiceOptionItem
 import com.example.data.VoiceStyle
 import com.example.service.CallReceptionistSessionState
+import com.example.service.DualSimCallMonitor
 import com.example.service.QuietRelayCallReceptionistCoordinator
 import com.example.service.SystemAccessChecker
 import com.example.service.SystemAccessStatus
 import com.example.voice.VoiceAssistantManager
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -100,12 +104,73 @@ class QuietRelayViewModel(application: Application) : AndroidViewModel(applicati
     private val _voiceState = MutableStateFlow<VoiceAssistantUiState>(VoiceAssistantUiState.Idle)
     val voiceState: StateFlow<VoiceAssistantUiState> = _voiceState.asStateFlow()
 
+    private val _isSyncingOfflineCallKit = MutableStateFlow(false)
+    val isSyncingOfflineCallKit: StateFlow<Boolean> = _isSyncingOfflineCallKit.asStateFlow()
+
+    private var offlineKitSyncJob: Job? = null
+    private var lastSyncedKitFingerprint: String? = null
+
     init {
         viewModelScope.launch {
             repository.settingsFlow.collect { latest ->
                 voiceManager.refreshVoicesForLanguage(latest.preferredLanguage)
+                val fp = latest.callKitFingerprint
+                if (latest.autoAnswerUnansweredCalls &&
+                    !latest.isOfflineCallKitReady &&
+                    lastSyncedKitFingerprint != fp
+                ) {
+                    scheduleOfflineCallKitSync(latest, force = false)
+                }
             }
         }
+    }
+
+    private fun scheduleOfflineCallKitSync(targetSettings: AssistantSettings, force: Boolean) {
+        val fp = targetSettings.callKitFingerprint
+        if (!force && lastSyncedKitFingerprint == fp && _isSyncingOfflineCallKit.value) return
+        lastSyncedKitFingerprint = fp
+        offlineKitSyncJob?.cancel()
+        offlineKitSyncJob = viewModelScope.launch {
+            if (!force) {
+                delay(900L) // Debounce rapid setting tweaks
+            }
+            if (!DualSimCallMonitor.isInternetAvailable(getApplication())) {
+                lastSyncedKitFingerprint = null
+                if (force) {
+                    _snackbarMessage.value = "Connect to Wi-Fi or mobile data to sync offline Gemini greeting"
+                }
+                return@launch
+            }
+            _isSyncingOfflineCallKit.value = true
+            try {
+                val kit = QuietRelayAiEngine.generateOfflineCallKit(targetSettings)
+                repository.settingsStore.saveCachedOfflineCallKit(
+                    openingGreeting = kit.openingGreeting,
+                    closingReply = kit.closingConfirmation,
+                    fingerprint = fp
+                )
+                if (force) {
+                    _snackbarMessage.value = "Offline Gemini greeting saved for SIM calls without data"
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                lastSyncedKitFingerprint = null
+                Log.w(TAG, "Unable to pre-cache offline Gemini call kit", e)
+                if (force) {
+                    _snackbarMessage.value = QuietRelayAiEngine.describeError(
+                        e,
+                        "Could not sync offline Gemini greeting."
+                    )
+                }
+            } finally {
+                _isSyncingOfflineCallKit.value = false
+            }
+        }
+    }
+
+    fun refreshOfflineCallKit() {
+        scheduleOfflineCallKitSync(settings.value, force = true)
     }
 
     private val _voiceGreetingPreview = MutableStateFlow<String?>(null)
@@ -259,6 +324,13 @@ class QuietRelayViewModel(application: Application) : AndroidViewModel(applicati
         }
     }
 
+    fun setAutoAnswerSimFilter(filter: AutoAnswerSimFilter) {
+        viewModelScope.launch {
+            repository.settingsStore.setAutoAnswerSimFilter(filter)
+            _snackbarMessage.value = "AI auto-pickup set to ${filter.label}"
+        }
+    }
+
     fun startInteractiveCallPickup(callerName: String, phoneNumber: String) {
         QuietRelayCallReceptionistCoordinator.startInteractiveCallSession(
             context = getApplication(),
@@ -269,6 +341,10 @@ class QuietRelayViewModel(application: Application) : AndroidViewModel(applicati
 
     fun answerCallNow() {
         QuietRelayCallReceptionistCoordinator.answerNowDuringCountdown(getApplication())
+    }
+
+    fun retryReceptionistGreeting() {
+        QuietRelayCallReceptionistCoordinator.retryOpeningTurn(getApplication())
     }
 
     fun listenToCallerInCall() {

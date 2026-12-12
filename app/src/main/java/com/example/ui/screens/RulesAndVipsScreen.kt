@@ -21,18 +21,22 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.PersonAdd
 import androidx.compose.material.icons.filled.PhoneForwarded
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Remove
+import androidx.compose.material.icons.filled.SimCard
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
@@ -55,6 +59,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import com.example.data.AssistantSettings
+import com.example.data.AutoAnswerSimFilter
 import com.example.data.VipContactEntity
 import com.example.data.VoiceStyle
 import com.example.service.SystemAccessStatus
@@ -73,6 +78,9 @@ fun RulesAndVipsScreen(
     onSetAutoSpeakVoiceResponses: (Boolean) -> Unit,
     onSetAutoAnswerCalls: (Boolean) -> Unit,
     onSetAutoAnswerDelaySeconds: (Int) -> Unit,
+    onSetAutoAnswerSimFilter: (AutoAnswerSimFilter) -> Unit,
+    isSyncingOfflineCallKit: Boolean,
+    onRefreshOfflineCallKit: () -> Unit,
     onSetRepeatCallBreakthrough: (Boolean) -> Unit,
     onSetEscalateUrgentAlerts: (Boolean) -> Unit,
     onSetIncludeAiSignature: (Boolean) -> Unit,
@@ -294,6 +302,128 @@ fun RulesAndVipsScreen(
                                         modifier = Modifier.testTag("pickup_delay_plus_button")
                                     ) {
                                         Icon(Icons.Filled.Add, contentDescription = "Increase ring wait")
+                                    }
+                                }
+                            }
+
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.SimCard,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Column {
+                                        Text(
+                                            text = "Active SIM for AI Auto-Pickup",
+                                            style = MaterialTheme.typography.titleSmall,
+                                            color = MaterialTheme.colorScheme.onSurface
+                                        )
+                                        Text(
+                                            text = "Choose whether AI answers SIM 1, SIM 2, or both SIMs",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                }
+
+                                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    items(AutoAnswerSimFilter.entries) { simOption ->
+                                        FilterChip(
+                                            selected = settings.autoAnswerSimFilter == simOption,
+                                            onClick = { onSetAutoAnswerSimFilter(simOption) },
+                                            label = { Text(simOption.shortLabel) },
+                                            colors = FilterChipDefaults.filterChipColors(
+                                                selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                                                selectedLabelColor = MaterialTheme.colorScheme.primary
+                                            ),
+                                            modifier = Modifier
+                                                .heightIn(min = 48.dp)
+                                                .testTag("sim_filter_${simOption.name.lowercase()}")
+                                        )
+                                    }
+                                }
+                            }
+
+                            // Dual-SIM Data-Drop Offline Gemini Kit Status
+                            Surface(
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = MaterialTheme.shapes.medium,
+                                color = if (settings.isOfflineCallKitReady) {
+                                    MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f)
+                                } else {
+                                    MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
+                                },
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (settings.isOfflineCallKitReady) {
+                                        MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)
+                                    } else {
+                                        MaterialTheme.colorScheme.outlineVariant
+                                    }
+                                )
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    if (isSyncingOfflineCallKit) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(18.dp),
+                                            strokeWidth = 2.dp
+                                        )
+                                    } else {
+                                        Icon(
+                                            imageVector = Icons.Filled.CheckCircle,
+                                            contentDescription = null,
+                                            tint = if (settings.isOfflineCallKitReady) {
+                                                MaterialTheme.colorScheme.primary
+                                            } else {
+                                                MaterialTheme.colorScheme.onSurfaceVariant
+                                            },
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = if (isSyncingOfflineCallKit) {
+                                                "Saving Gemini Greeting for Offline SIM Calls..."
+                                            } else if (settings.isOfflineCallKitReady) {
+                                                "Dual-SIM Data-Drop Protection Ready"
+                                            } else {
+                                                "Sync Offline SIM Call Greeting"
+                                            },
+                                            style = MaterialTheme.typography.labelLarge,
+                                            color = MaterialTheme.colorScheme.onSurface
+                                        )
+                                        Text(
+                                            text = if (settings.isOfflineCallKitReady) {
+                                                "AI will still speak in ${settings.preferredLanguage.displayName} even if mobile data turns off during a SIM 1 or SIM 2 call."
+                                            } else {
+                                                "Pre-saves your Gemini greeting so SIM calls without mobile data never fail."
+                                            },
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    IconButton(
+                                        onClick = onRefreshOfflineCallKit,
+                                        enabled = !isSyncingOfflineCallKit,
+                                        modifier = Modifier.testTag("refresh_offline_call_kit_btn")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Filled.Refresh,
+                                            contentDescription = "Refresh offline Gemini greeting"
+                                        )
                                     }
                                 }
                             }

@@ -167,6 +167,20 @@ enum class VoiceStyle(
     CRISP("Crisp Brief", "Faster, concise delivery", 1.12f, 1.0f)
 }
 
+enum class AutoAnswerSimFilter(
+    val label: String,
+    val shortLabel: String
+) {
+    BOTH_SIMS("Both SIMs (SIM 1 & 2)", "Both SIMs"),
+    SIM_1_ONLY("SIM 1 Only", "SIM 1"),
+    SIM_2_ONLY("SIM 2 Only", "SIM 2")
+}
+
+data class OfflineCallKit(
+    val openingGreeting: String,
+    val closingConfirmation: String
+)
+
 data class AssistantSettings(
     val isBusyShieldActive: Boolean = false,
     val activeMode: BusyMode = BusyMode.MEETING,
@@ -178,6 +192,10 @@ data class AssistantSettings(
     val selectedVoiceName: String = "",
     val autoAnswerUnansweredCalls: Boolean = true,
     val autoAnswerDelaySeconds: Int = 10,
+    val autoAnswerSimFilter: AutoAnswerSimFilter = AutoAnswerSimFilter.BOTH_SIMS,
+    val cachedOpeningGreeting: String = "",
+    val cachedClosingReply: String = "",
+    val cachedCallKitFingerprint: String = "",
     val autoSpeakUrgentAlerts: Boolean = true,
     val autoSpeakVoiceResponses: Boolean = true,
     val autoSendMessageReplies: Boolean = true,
@@ -187,7 +205,21 @@ data class AssistantSettings(
     val includeAiSignature: Boolean = false,
     val cooldownMinutes: Int = 5,
     val isDarkTheme: Boolean = true
-)
+) {
+    val callKitFingerprint: String
+        get() = listOf(
+            activeMode.name,
+            customContextNote.trim(),
+            returnTimeLabel.trim(),
+            replyTone.name,
+            preferredLanguage.name
+        ).joinToString("|")
+
+    val isOfflineCallKitReady: Boolean
+        get() = cachedOpeningGreeting.isNotBlank() &&
+            cachedClosingReply.isNotBlank() &&
+            cachedCallKitFingerprint == callKitFingerprint
+}
 
 data class CallTranscriptLine(
     val id: Long = System.nanoTime(),

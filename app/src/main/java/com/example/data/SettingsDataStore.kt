@@ -29,6 +29,10 @@ class SettingsDataStore(private val context: Context) {
         val SELECTED_VOICE_NAME = stringPreferencesKey("selected_voice_name")
         val AUTO_ANSWER_CALLS = booleanPreferencesKey("auto_answer_calls")
         val AUTO_ANSWER_DELAY_SEC = intPreferencesKey("auto_answer_delay_sec")
+        val AUTO_ANSWER_SIM_FILTER = stringPreferencesKey("auto_answer_sim_filter")
+        val CACHED_OPENING_GREETING = stringPreferencesKey("cached_opening_greeting")
+        val CACHED_CLOSING_REPLY = stringPreferencesKey("cached_closing_reply")
+        val CACHED_CALL_KIT_FINGERPRINT = stringPreferencesKey("cached_call_kit_fingerprint")
         val AUTO_SPEAK_URGENT = booleanPreferencesKey("auto_speak_urgent")
         val AUTO_SPEAK_RESPONSES = booleanPreferencesKey("auto_speak_responses")
         val AUTO_SEND_MESSAGES = booleanPreferencesKey("auto_send_messages")
@@ -51,6 +55,9 @@ class SettingsDataStore(private val context: Context) {
         val voiceStyleName = prefs[Keys.VOICE_STYLE] ?: VoiceStyle.EXECUTIVE.name
         val voiceStyle = VoiceStyle.entries.firstOrNull { it.name == voiceStyleName }
             ?: VoiceStyle.EXECUTIVE
+        val simFilterName = prefs[Keys.AUTO_ANSWER_SIM_FILTER] ?: AutoAnswerSimFilter.BOTH_SIMS.name
+        val simFilter = AutoAnswerSimFilter.entries.firstOrNull { it.name == simFilterName }
+            ?: AutoAnswerSimFilter.BOTH_SIMS
 
         AssistantSettings(
             isBusyShieldActive = prefs[Keys.IS_SHIELD_ACTIVE] ?: false,
@@ -63,6 +70,10 @@ class SettingsDataStore(private val context: Context) {
             selectedVoiceName = prefs[Keys.SELECTED_VOICE_NAME] ?: "",
             autoAnswerUnansweredCalls = prefs[Keys.AUTO_ANSWER_CALLS] ?: true,
             autoAnswerDelaySeconds = prefs[Keys.AUTO_ANSWER_DELAY_SEC] ?: 10,
+            autoAnswerSimFilter = simFilter,
+            cachedOpeningGreeting = prefs[Keys.CACHED_OPENING_GREETING] ?: "",
+            cachedClosingReply = prefs[Keys.CACHED_CLOSING_REPLY] ?: "",
+            cachedCallKitFingerprint = prefs[Keys.CACHED_CALL_KIT_FINGERPRINT] ?: "",
             autoSpeakUrgentAlerts = prefs[Keys.AUTO_SPEAK_URGENT] ?: true,
             autoSpeakVoiceResponses = prefs[Keys.AUTO_SPEAK_RESPONSES] ?: true,
             autoSendMessageReplies = prefs[Keys.AUTO_SEND_MESSAGES] ?: true,
@@ -118,6 +129,28 @@ class SettingsDataStore(private val context: Context) {
 
     suspend fun setAutoAnswerDelaySeconds(seconds: Int) {
         context.quietRelayDataStore.edit { it[Keys.AUTO_ANSWER_DELAY_SEC] = seconds.coerceIn(5, 25) }
+    }
+
+    suspend fun setAutoAnswerSimFilter(filter: AutoAnswerSimFilter) {
+        context.quietRelayDataStore.edit { it[Keys.AUTO_ANSWER_SIM_FILTER] = filter.name }
+    }
+
+    suspend fun saveCachedOfflineCallKit(
+        openingGreeting: String,
+        closingReply: String,
+        fingerprint: String
+    ) {
+        context.quietRelayDataStore.edit { prefs ->
+            if (openingGreeting.isNotBlank()) {
+                prefs[Keys.CACHED_OPENING_GREETING] = openingGreeting.trim()
+            }
+            if (closingReply.isNotBlank()) {
+                prefs[Keys.CACHED_CLOSING_REPLY] = closingReply.trim()
+            }
+            if (fingerprint.isNotBlank()) {
+                prefs[Keys.CACHED_CALL_KIT_FINGERPRINT] = fingerprint
+            }
+        }
     }
 
     suspend fun setAutoSpeakUrgentAlerts(enabled: Boolean) {

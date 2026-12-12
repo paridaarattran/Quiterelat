@@ -45,6 +45,7 @@ import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.PhoneInTalk
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.RingVolume
 import androidx.compose.material.icons.filled.Sms
 import androidx.compose.material3.AlertDialog
@@ -89,6 +90,7 @@ import com.example.service.SystemAccessChecker
 fun LiveCallReceptionistOverlay(
     state: CallReceptionistSessionState,
     onAnswerNow: () -> Unit,
+    onRetryGreeting: () -> Unit,
     onListenForCaller: () -> Unit,
     onSubmitCallerUtterance: (String) -> Unit,
     onEndCallAndNotify: () -> Unit,
@@ -226,7 +228,11 @@ fun LiveCallReceptionistOverlay(
                                 color = MaterialTheme.colorScheme.onSurface
                             )
                             Text(
-                                text = state.phoneNumber,
+                                text = if (state.simLabel.isNotBlank()) {
+                                    "${state.simLabel} • ${state.phoneNumber}"
+                                } else {
+                                    state.phoneNumber
+                                },
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -364,12 +370,38 @@ fun LiveCallReceptionistOverlay(
                         shape = MaterialTheme.shapes.medium,
                         color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.65f)
                     ) {
-                        Text(
-                            text = state.errorMessage,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.error,
-                            modifier = Modifier.padding(12.dp)
-                        )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Text(
+                                text = state.errorMessage,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error,
+                                modifier = Modifier.weight(1f)
+                            )
+                            if (state.phase == CallReceptionistPhase.ERROR || state.transcript.isEmpty()) {
+                                Button(
+                                    onClick = onRetryGreeting,
+                                    modifier = Modifier
+                                        .heightIn(min = 48.dp)
+                                        .testTag("retry_ai_greeting_btn"),
+                                    shape = RoundedCornerShape(12.dp),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.Refresh,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Retry AI")
+                                }
+                            }
+                        }
                     }
                 }
 

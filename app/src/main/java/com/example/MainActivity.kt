@@ -61,6 +61,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.ai.configureAppCheck
 import com.example.data.LocalizedStrings
+import com.example.service.DualSimCallMonitor
 import com.example.service.NotificationHelper
 import com.example.service.SystemAccessChecker
 import com.example.ui.QuietRelayViewModel
@@ -93,6 +94,7 @@ class MainActivity : ComponentActivity() {
         // STEP 1: Configure App Check with launch intent BEFORE Compose UI or ViewModels
         configureAppCheck(this, intent)
         NotificationHelper.ensureChannels(this)
+        DualSimCallMonitor.ensureStarted(this)
 
         enableEdgeToEdge()
 
@@ -134,6 +136,7 @@ private fun QuietRelayApp(viewModel: QuietRelayViewModel) {
     val voiceHistory by viewModel.voiceHistory.collectAsStateWithLifecycle()
     val voiceGreetingPreview by viewModel.voiceGreetingPreview.collectAsStateWithLifecycle()
     val isGeneratingGreeting by viewModel.isGeneratingGreeting.collectAsStateWithLifecycle()
+    val isSyncingOfflineCallKit by viewModel.isSyncingOfflineCallKit.collectAsStateWithLifecycle()
     val callReceptionistState by viewModel.callReceptionistState.collectAsStateWithLifecycle()
 
     var currentTab by rememberSaveable { mutableStateOf(QuietRelayTab.SHIELD) }
@@ -146,6 +149,7 @@ private fun QuietRelayApp(viewModel: QuietRelayViewModel) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 viewModel.refreshSystemAccess()
+                DualSimCallMonitor.ensureStarted(context)
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -209,10 +213,11 @@ private fun QuietRelayApp(viewModel: QuietRelayViewModel) {
         contract = ActivityResultContracts.RequestMultiplePermissions()
     ) { results ->
         viewModel.refreshSystemAccess()
+        DualSimCallMonitor.ensureStarted(context)
         val allGranted = results.values.all { it }
         if (allGranted) {
             viewModel.setAutoAnswerUnansweredCalls(true)
-            viewModel.showMessage("Auto-answer enabled — AI will pick up unanswered calls in ${settings.preferredLanguage.displayName}")
+            viewModel.showMessage("Auto-answer enabled for SIM 1 & SIM 2 — AI will pick up unanswered calls in ${settings.preferredLanguage.displayName}")
         } else {
             viewModel.showMessage("Phone & Answer Calls permissions are required for automatic call pickup")
         }
@@ -449,6 +454,9 @@ private fun QuietRelayApp(viewModel: QuietRelayViewModel) {
                                 }
                             },
                             onSetAutoAnswerDelaySeconds = viewModel::setAutoAnswerDelaySeconds,
+                            onSetAutoAnswerSimFilter = viewModel::setAutoAnswerSimFilter,
+                            isSyncingOfflineCallKit = isSyncingOfflineCallKit,
+                            onRefreshOfflineCallKit = viewModel::refreshOfflineCallKit,
                             onSetRepeatCallBreakthrough = viewModel::setRepeatCallBreakthrough,
                             onSetEscalateUrgentAlerts = viewModel::setEscalateUrgentAlerts,
                             onSetIncludeAiSignature = viewModel::setIncludeAiSignature,
@@ -466,6 +474,7 @@ private fun QuietRelayApp(viewModel: QuietRelayViewModel) {
             LiveCallReceptionistOverlay(
                 state = callReceptionistState,
                 onAnswerNow = viewModel::answerCallNow,
+                onRetryGreeting = viewModel::retryReceptionistGreeting,
                 onListenForCaller = {
                     if (systemAccess.recordAudioGranted) {
                         viewModel.listenToCallerInCall()

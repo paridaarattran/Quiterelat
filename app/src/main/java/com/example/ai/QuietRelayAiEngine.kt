@@ -10,6 +10,7 @@ import com.example.data.CallerIntentAnalysis
 import com.example.data.IntentCategory
 import com.example.data.InteractionChannel
 import com.example.data.InteractionLogEntity
+import com.example.data.OfflineCallKit
 import com.example.data.ReplyTone
 import com.example.data.VipContactEntity
 import com.example.data.VoiceCommandResult
@@ -21,6 +22,7 @@ import com.google.firebase.ai.type.RequestTimeoutException
 import com.google.firebase.ai.type.Schema
 import com.google.firebase.ai.type.ServerException
 import com.google.firebase.ai.type.ThinkingLevel
+import com.google.firebase.ai.type.UnknownException
 import com.google.firebase.ai.type.content
 import com.google.firebase.ai.type.generationConfig
 import com.google.firebase.ai.type.thinkingConfig
@@ -147,6 +149,17 @@ object QuietRelayAiEngine {
             ),
             "conversationComplete" to Schema.boolean(
                 description = "True once the caller has clearly explained why they called and the AI has thanked them and said goodbye; false if the AI still needs to ask for the purpose or a missing detail."
+            )
+        )
+    )
+
+    private val offlineCallKitSchema = Schema.obj(
+        properties = mapOf(
+            "openingGreeting" to Schema.string(
+                description = "A natural, polite 1-2 sentence spoken opening greeting (plain words, no markdown/emojis) informing the caller the owner is currently busy with their active mode & ETA, introducing yourself as their AI assistant, and asking who is calling and why."
+            ),
+            "closingConfirmation" to Schema.string(
+                description = "A natural, polite 1-2 sentence spoken closing confirmation (plain words, no markdown/emojis) thanking the caller, confirming you have noted their reason for calling and will notify the owner immediately, mentioning when the owner will be free, and saying goodbye."
             )
         )
     )
@@ -287,19 +300,99 @@ object QuietRelayAiEngine {
         )
     }
 
+    private fun buildOfflineCallKitConfig(level: ThinkingLevel) = generationConfig {
+        responseMimeType = "application/json"
+        responseSchema = offlineCallKitSchema
+        maxOutputTokens = 2048
+        thinkingConfig = thinkingConfig {
+            thinkingLevel = level
+        }
+    }
+
+    private val primaryOfflineCallKitModel: GenerativeModel by lazy {
+        Firebase.ai.generativeModel(
+            modelName = "gemini-4-hydrogen",
+            generationConfig = buildOfflineCallKitConfig(ThinkingLevel.LOW),
+            systemInstruction = callReceptionistSystemPrompt
+        )
+    }
+
+    private val fallbackOfflineCallKitModel: GenerativeModel by lazy {
+        Firebase.ai.generativeModel(
+            modelName = "gemini-3.5-flash-lite",
+            generationConfig = buildOfflineCallKitConfig(ThinkingLevel.MINIMAL),
+            systemInstruction = callReceptionistSystemPrompt
+        )
+    }
+
     private fun isTransientAiFailure(e: Exception): Boolean {
         if (e is RequestTimeoutException || e is QuotaExceededException) {
             return true
         }
-        if (e is ServerException) {
-            val message = e.message.orEmpty().lowercase()
-            if ("app check" in message || NON_TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message)) {
-                return false
+        val combinedMessage = buildString {
+            append(e.message.orEmpty())
+            e.cause?.message?.let {
+                append(' ')
+                append(it)
             }
-            return TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message) ||
-                TRANSIENT_SERVER_ERROR_PHRASES.any { phrase -> phrase in message }
+        }.lowercase()
+
+        if ("app check" in combinedMessage || NON_TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(combinedMessage)) {
+            return false
+        }
+        if (e is ServerException) {
+            return TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(combinedMessage) ||
+                TRANSIENT_SERVER_ERROR_PHRASES.any { phrase -> phrase in combinedMessage }
+        }
+        if (e is UnknownException) {
+            // Firebase AI Logic wraps transient socket/network resets (common when a dual-SIM
+            // voice call connects) and transport glitches inside UnknownException.
+            return true
         }
         return false
+    }
+
+    fun describeError(e: Throwable, fallback: String): String {
+        val cause = e.cause
+        val topMsg = e.localizedMessage?.trim().orEmpty()
+        val causeMsg = cause?.localizedMessage?.trim().orEmpty()
+        val combined = "$topMsg $causeMsg".lowercase()
+
+        if ("unable to resolve host" in combined ||
+            "failed to connect" in combined ||
+            "network" in combined ||
+            "socket" in combined ||
+            "timeout" in combined
+        ) {
+            return "Network briefly interrupted during call — tap Retry AI below."
+        }
+        if (topMsg.equals("Something unexpected happened.", ignoreCase = true) && cause != null) {
+            val detail = causeMsg.ifBlank { cause.javaClass.simpleName }
+            return "AI connection error ($detail). Tap Retry AI."
+        }
+        return when {
+            topMsg.isNotBlank() && causeMsg.isNotBlank() && !topMsg.contains(causeMsg, ignoreCase = true) ->
+                "$topMsg ($causeMsg)"
+            topMsg.isNotBlank() -> topMsg
+            causeMsg.isNotBlank() -> causeMsg
+            else -> fallback
+        }
+    }
+
+    private fun extractCleanJson(raw: String): String {
+        val trimmed = raw.trim()
+        val unfenced = if (trimmed.startsWith("```")) {
+            trimmed.removePrefix("```json")
+                .removePrefix("```JSON")
+                .removePrefix("```")
+                .removeSuffix("```")
+                .trim()
+        } else {
+            trimmed
+        }
+        val start = unfenced.indexOf('{')
+        val end = unfenced.lastIndexOf('}')
+        return if (start >= 0 && end > start) unfenced.substring(start, end + 1) else unfenced
     }
 
     private suspend fun <T> runWithFallback(
@@ -318,7 +411,7 @@ object QuietRelayAiEngine {
             if (!isTransientAiFailure(e)) {
                 throw e
             }
-            Log.w(TAG, "Primary model hit transient error; falling back", e)
+            Log.w(TAG, "Primary model hit transient error; falling back to lite model", e)
         }
         return withTimeout(FALLBACK_TIMEOUT_MS) { block(fallback) }
     }
@@ -562,7 +655,7 @@ object QuietRelayAiEngine {
             throw IllegalStateException("AI Call Receptionist returned an empty response.")
         }
 
-        val json = JSONObject(rawJson)
+        val json = JSONObject(extractCleanJson(rawJson))
         val rawCategory = json.optString("intentCategory", "FOLLOW_UP").uppercase()
         val category = IntentCategory.entries.firstOrNull { it.name == rawCategory }
             ?: IntentCategory.FOLLOW_UP
@@ -579,8 +672,55 @@ object QuietRelayAiEngine {
         )
     }
 
+    /**
+     * Pre-generates a genuine Gemini-authored opening greeting & closing confirmation while the
+     * phone is online so Dual-SIM calls that temporarily suspend mobile data can still speak
+     * naturally to the caller without network errors.
+     */
+    suspend fun generateOfflineCallKit(settings: AssistantSettings): OfflineCallKit {
+        val prompt = """
+            Prepare two natural spoken scripts for QuietRelay AI Call Receptionist to use when answering an unanswered phone call on the owner's behalf:
+            - Owner Busy Mode: ${settings.activeMode.title}
+            - Owner Busy Context: "${settings.customContextNote}"
+            - Owner Available ETA: "${settings.returnTimeLabel}"
+            - Reply Tone: ${settings.replyTone.label} (${settings.replyTone.instruction})
+            - REQUIRED SPOKEN LANGUAGE: ${settings.preferredLanguage.displayName} — ${settings.preferredLanguage.promptInstruction}
+
+            1. openingGreeting: Greet the caller, state the owner is currently busy (using the context & ETA), introduce yourself as their AI assistant, and ask who is calling and what the call is about.
+            2. closingConfirmation: Thank the caller for sharing the reason, assure them you will notify the owner right away with their message, mention the owner's ETA, and say a warm goodbye.
+
+            Plain spoken sentences only (1-2 sentences each, no markdown, no emojis, no quotes). Return strict JSON matching the schema.
+        """.trimIndent()
+
+        val rawJson = runWithFallback(primaryOfflineCallKitModel, fallbackOfflineCallKitModel) { model ->
+            val buffer = StringBuilder()
+            model.generateContentStream(prompt).collect { chunk ->
+                val text = chunk.text
+                if (!text.isNullOrEmpty()) {
+                    buffer.append(text)
+                }
+            }
+            buffer.toString()
+        }
+
+        if (rawJson.isBlank()) {
+            throw IllegalStateException("AI returned an empty offline call kit.")
+        }
+
+        val json = JSONObject(extractCleanJson(rawJson))
+        val opening = json.optString("openingGreeting", "").trim()
+        val closing = json.optString("closingConfirmation", "").trim()
+        if (opening.isBlank() || closing.isBlank()) {
+            throw IllegalStateException("Offline call kit was incomplete.")
+        }
+        return OfflineCallKit(
+            openingGreeting = opening,
+            closingConfirmation = closing
+        )
+    }
+
     private fun parseAnalysisJson(rawJson: String): CallerIntentAnalysis {
-        val json = JSONObject(rawJson)
+        val json = JSONObject(extractCleanJson(rawJson))
         val rawCategory = json.optString("intentCategory", "FOLLOW_UP").uppercase()
         val category = IntentCategory.entries.firstOrNull { it.name == rawCategory }
             ?: IntentCategory.FOLLOW_UP
@@ -613,7 +753,7 @@ object QuietRelayAiEngine {
     }
 
     private fun parseVoiceCommandJson(rawJson: String): VoiceCommandResult {
-        val json = JSONObject(rawJson)
+        val json = JSONObject(extractCleanJson(rawJson))
         val action = json.optString("action", "GENERAL_ANSWER").uppercase()
         val rawMode = json.optString("busyMode", "NONE").uppercase()
         val busyMode = BusyMode.entries.firstOrNull { it.name == rawMode }

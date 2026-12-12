@@ -172,8 +172,12 @@ class VoiceAssistantManager(context: Context) {
             }
 
             try {
+                // During an active cellular call (MODE_IN_CALL), third-party apps using
+                // STREAM_VOICE_CALL are frequently muted by OEM audio policy. Playing via
+                // USAGE_MEDIA / STREAM_MUSIC while speakerphone is ON plays loudly through the
+                // bottom loudspeaker so the microphone transmits the AI voice to the caller.
                 val usage = if (forPhoneCall) {
-                    android.media.AudioAttributes.USAGE_VOICE_COMMUNICATION
+                    android.media.AudioAttributes.USAGE_MEDIA
                 } else {
                     android.media.AudioAttributes.USAGE_ASSISTANT
                 }
@@ -206,7 +210,11 @@ class VoiceAssistantManager(context: Context) {
             if (!appliedCustomVoice) {
                 val result = engine.setLanguage(targetLocale)
                 if (result == TextToSpeech.LANG_MISSING_DATA || result == TextToSpeech.LANG_NOT_SUPPORTED) {
-                    engine.setLanguage(Locale.US)
+                    Log.w(TAG, "TTS locale ${targetLocale.toLanguageTag()} unavailable (code=$result); falling back to device default.")
+                    val defaultResult = engine.setLanguage(Locale.getDefault())
+                    if (defaultResult == TextToSpeech.LANG_MISSING_DATA || defaultResult == TextToSpeech.LANG_NOT_SUPPORTED) {
+                        engine.setLanguage(Locale.US)
+                    }
                 }
             }
 
@@ -219,15 +227,16 @@ class VoiceAssistantManager(context: Context) {
             val params = Bundle().apply {
                 putInt(
                     TextToSpeech.Engine.KEY_PARAM_STREAM,
-                    if (forPhoneCall) {
-                        android.media.AudioManager.STREAM_VOICE_CALL
-                    } else {
-                        android.media.AudioManager.STREAM_MUSIC
-                    }
+                    android.media.AudioManager.STREAM_MUSIC
                 )
                 putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 1.0f)
             }
-            engine.speak(cleanText, TextToSpeech.QUEUE_FLUSH, params, utteranceId)
+            val speakResult = engine.speak(cleanText, TextToSpeech.QUEUE_FLUSH, params, utteranceId)
+            if (speakResult == TextToSpeech.ERROR) {
+                Log.e(TAG, "TextToSpeech.speak returned ERROR for utterance $utteranceId")
+                _isSpeaking.value = false
+                utteranceCallbacks.remove(utteranceId)?.invoke()
+            }
         }
     }
 

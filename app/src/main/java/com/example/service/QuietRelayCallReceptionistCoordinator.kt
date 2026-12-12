@@ -13,6 +13,8 @@ import androidx.core.content.ContextCompat
 import com.example.ai.QuietRelayAiEngine
 import com.example.ai.configureAppCheck
 import com.example.data.AssistantLanguage
+import com.example.data.AutoAnswerSimFilter
+import com.example.data.CallReceptionistTurnResponse
 import com.example.data.CallTranscriptLine
 import com.example.data.IntentCategory
 import com.example.data.InteractionAction
@@ -22,10 +24,12 @@ import com.example.data.QuietRelayRepository
 import com.example.voice.VoiceAssistantManager
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -50,6 +54,7 @@ data class CallReceptionistSessionState(
     val isRealPhoneCall: Boolean = false,
     val callerName: String = "",
     val phoneNumber: String = "",
+    val simLabel: String = "",
     val language: AssistantLanguage = AssistantLanguage.ENGLISH,
     val countdownSecondsRemaining: Int = 0,
     val transcript: List<CallTranscriptLine> = emptyList(),
@@ -66,13 +71,19 @@ object QuietRelayCallReceptionistCoordinator {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var activeJob: Job? = null
+    private var prefetchedOpeningTurn: Deferred<Result<CallReceptionistTurnResponse>>? = null
     private var voiceManager: VoiceAssistantManager? = null
+    private var previousMusicVolume: Int? = null
+    private var changedAudioModeForCall = false
 
     @Volatile
     private var autoAnswerTriggeredForCurrentCall = false
 
     @Volatile
     private var activeRealCallRingLock = false
+
+    @Volatile
+    private var activeCallSubscriptionId: Int? = null
 
     private val _sessionState = MutableStateFlow(CallReceptionistSessionState())
     val sessionState: StateFlow<CallReceptionistSessionState> = _sessionState.asStateFlow()
@@ -84,35 +95,51 @@ object QuietRelayCallReceptionistCoordinator {
     }
 
     /**
-     * Triggered by QuietRelayCallScreeningService AND/OR QuietRelayPhoneStateReceiver when a
-     * real incoming phone call rings. Deduplicates multiple RINGING events so Android's duplicate
-     * broadcasts never reset or cancel the active pickup countdown.
+     * Triggered by DualSimCallMonitor, QuietRelayCallScreeningService, AND/OR
+     * QuietRelayPhoneStateReceiver when a real incoming phone call rings on SIM 1 or SIM 2.
+     * Deduplicates multiple RINGING events and tracks the ringing SIM subscription ID so an
+     * IDLE event from the other SIM never cancels an active SIM 2 call.
      */
     fun onRealCallRinging(
         context: Context,
         incomingNumber: String?,
-        callerDisplayName: String? = null
+        callerDisplayName: String? = null,
+        subscriptionId: Int? = null,
+        simLabel: String? = null
     ) {
         val appContext = context.applicationContext
         val cleanPhone = incomingNumber?.trim()?.takeIf { it.isNotBlank() }
         val cleanName = callerDisplayName?.trim()?.takeIf { it.isNotBlank() }
+        val resolvedSimLabel = simLabel?.trim()?.takeIf { it.isNotBlank() }
+            ?: DualSimCallMonitor.resolveSimLabel(appContext, subscriptionId)
 
-        // Deduplicate: Android fires PHONE_STATE=RINGING twice and CallScreeningService also calls this
+        // Deduplicate: Android fires PHONE_STATE=RINGING twice + DualSimCallMonitor + CallScreeningService
         val existing = _sessionState.value
         if (activeRealCallRingLock || (existing.isActive && existing.isRealPhoneCall)) {
+            if (subscriptionId != null && activeCallSubscriptionId == null) {
+                activeCallSubscriptionId = subscriptionId
+            }
+            var updated = existing
             if (cleanPhone != null && (existing.phoneNumber.isBlank() || existing.phoneNumber == "Incoming Caller")) {
-                _sessionState.value = existing.copy(
+                updated = updated.copy(
                     phoneNumber = cleanPhone,
                     callerName = cleanName ?: existing.callerName.takeIf { it != "Incoming Caller" } ?: cleanPhone
                 )
             } else if (cleanName != null && (existing.callerName.isBlank() || existing.callerName == "Incoming Caller")) {
-                _sessionState.value = existing.copy(callerName = cleanName)
+                updated = updated.copy(callerName = cleanName)
+            }
+            if (resolvedSimLabel != null && existing.simLabel.isBlank()) {
+                updated = updated.copy(simLabel = resolvedSimLabel)
+            }
+            if (updated != existing) {
+                _sessionState.value = updated
             }
             return
         }
 
         activeRealCallRingLock = true
         autoAnswerTriggeredForCurrentCall = false
+        activeCallSubscriptionId = subscriptionId
         val phoneNumber = cleanPhone ?: "Incoming Caller"
 
         activeJob?.cancel()
@@ -121,13 +148,42 @@ object QuietRelayCallReceptionistCoordinator {
             val settings = repository.getCurrentSettings()
             if (!settings.isBusyShieldActive || !settings.autoAnswerUnansweredCalls) {
                 activeRealCallRingLock = false
+                activeCallSubscriptionId = null
                 return@launch
+            }
+
+            // Enforce SIM 1 / SIM 2 / Both SIMs filter
+            val simSlotIndex = DualSimCallMonitor.resolveSimSlotIndex(
+                context = appContext,
+                subscriptionId = subscriptionId,
+                simLabel = resolvedSimLabel
+            )
+            val blockedBySimFilter = when (settings.autoAnswerSimFilter) {
+                AutoAnswerSimFilter.BOTH_SIMS -> false
+                AutoAnswerSimFilter.SIM_1_ONLY -> simSlotIndex == 1
+                AutoAnswerSimFilter.SIM_2_ONLY -> simSlotIndex == 0
+            }
+            if (blockedBySimFilter) {
+                Log.d(
+                    TAG,
+                    "Skipping auto-answer for SIM slot ${simSlotIndex?.plus(1)} due to filter ${settings.autoAnswerSimFilter}."
+                )
+                activeRealCallRingLock = false
+                activeCallSubscriptionId = null
+                return@launch
+            }
+
+            val finalSimLabel = resolvedSimLabel ?: when (simSlotIndex) {
+                0 -> "SIM 1"
+                1 -> "SIM 2"
+                else -> null
             }
 
             val vip = repository.findMatchingVip(cleanName ?: phoneNumber, phoneNumber)
             if (vip != null && vip.allowCallBypass) {
                 Log.d(TAG, "VIP caller $phoneNumber — skipping auto-answer receptionist.")
                 activeRealCallRingLock = false
+                activeCallSubscriptionId = null
                 return@launch
             }
 
@@ -137,10 +193,31 @@ object QuietRelayCallReceptionistCoordinator {
 
             val resolvedName = vip?.name ?: cleanName ?: phoneNumber
             val delaySec = settings.autoAnswerDelaySeconds.coerceIn(5, 25)
+            val simPrefix = finalSimLabel?.let { "$it • " }.orEmpty()
+
+            // Pre-generate the real Gemini opening greeting DURING the ringing countdown only if
+            // internet is currently reachable; if SIM 1 call already suspended mobile data, we will
+            // immediately speak the cached Gemini greeting on pickup with zero network timeout!
+            prefetchedOpeningTurn?.cancel()
+            prefetchedOpeningTurn = if (DualSimCallMonitor.isInternetAvailable(appContext)) {
+                scope.async {
+                    runCatching {
+                        QuietRelayAiEngine.conductCallReceptionistTurn(
+                            callerName = resolvedName,
+                            phoneNumber = phoneNumber,
+                            transcriptHistory = emptyList(),
+                            latestCallerUtterance = null,
+                            settings = settings
+                        )
+                    }
+                }
+            } else {
+                null
+            }
 
             QuietRelayCallReceptionistService.startOrUpdate(
                 context = appContext,
-                title = "QuietRelay AI • Incoming Call",
+                title = "QuietRelay AI • ${simPrefix}Incoming Call",
                 text = "Will auto-answer $resolvedName in ${delaySec}s (${settings.preferredLanguage.displayName})"
             )
 
@@ -150,6 +227,7 @@ object QuietRelayCallReceptionistCoordinator {
                 isRealPhoneCall = true,
                 callerName = resolvedName,
                 phoneNumber = phoneNumber,
+                simLabel = finalSimLabel.orEmpty(),
                 language = settings.preferredLanguage,
                 countdownSecondsRemaining = delaySec
             )
@@ -162,10 +240,21 @@ object QuietRelayCallReceptionistCoordinator {
             // CRITICAL: Set flag BEFORE acceptRingingCall() so the immediate OFFHOOK broadcast
             // does NOT mistake our AI pickup for the user manually answering the call!
             autoAnswerTriggeredForCurrentCall = true
-            val answered = tryAcceptRingingCall(appContext)
+            var answered = tryAcceptRingingCall(appContext)
+            if (answered) {
+                // On some dual-SIM OEMs, SIM 2 ringing takes a moment to accept; retry once if still ringing
+                delay(450L)
+                if (DualSimCallMonitor.isAnySimRinging(appContext)) {
+                    Log.d(TAG, "Call still ringing on secondary SIM after first accept; retrying acceptRingingCall.")
+                    answered = tryAcceptRingingCall(appContext)
+                }
+            }
             if (!answered) {
                 autoAnswerTriggeredForCurrentCall = false
                 activeRealCallRingLock = false
+                activeCallSubscriptionId = null
+                prefetchedOpeningTurn?.cancel()
+                prefetchedOpeningTurn = null
                 QuietRelayCallReceptionistService.stop(appContext)
                 _sessionState.value = _sessionState.value.copy(
                     phase = CallReceptionistPhase.ERROR,
@@ -177,23 +266,31 @@ object QuietRelayCallReceptionistCoordinator {
             val latestCaller = _sessionState.value.callerName
             QuietRelayCallReceptionistService.startOrUpdate(
                 context = appContext,
-                title = "QuietRelay AI • On Call with $latestCaller",
+                title = "QuietRelay AI • ${simPrefix}On Call with $latestCaller",
                 text = "Speaking in ${settings.preferredLanguage.displayName} & detecting call purpose..."
             )
 
-            delay(900L) // Allow telecom audio path to connect before routing speakerphone
+            delay(650L) // Allow telecom audio path to connect before routing speakerphone
             enableSpeakerphone(appContext, true)
-            delay(400L)
+            delay(350L)
             runOpeningAiTurn(appContext, autoListenAfterSpeech = true)
         }
     }
 
-    fun onRealCallOffHook(context: Context? = null) {
+    fun onRealCallOffHook(context: Context? = null, subscriptionId: Int? = null) {
+        val activeSub = activeCallSubscriptionId
+        if (subscriptionId != null && activeSub != null && subscriptionId != activeSub) {
+            Log.d(TAG, "Ignoring OFFHOOK for other SIM (subId=$subscriptionId, active=$activeSub)")
+            return
+        }
         // If the user picked up manually before our countdown ended, cancel the receptionist cleanly
         if (!autoAnswerTriggeredForCurrentCall) {
             Log.d(TAG, "User answered call manually — canceling AI receptionist countdown.")
             activeRealCallRingLock = false
+            activeCallSubscriptionId = null
             activeJob?.cancel()
+            prefetchedOpeningTurn?.cancel()
+            prefetchedOpeningTurn = null
             context?.let { QuietRelayCallReceptionistService.stop(it) }
             _sessionState.value = CallReceptionistSessionState()
         } else {
@@ -201,8 +298,26 @@ object QuietRelayCallReceptionistCoordinator {
         }
     }
 
-    fun onRealCallIdle(context: Context) {
+    fun onRealCallIdle(context: Context, subscriptionId: Int? = null) {
         val appContext = context.applicationContext
+        val activeSub = activeCallSubscriptionId
+
+        // CRITICAL DUAL-SIM GUARD #1: Ignore IDLE events belonging to the OTHER SIM slot
+        if (subscriptionId != null && activeSub != null && subscriptionId != activeSub) {
+            Log.d(TAG, "Ignoring IDLE from non-active SIM (subId=$subscriptionId, active=$activeSub)")
+            return
+        }
+
+        // CRITICAL DUAL-SIM GUARD #2: Even when Android omits subscriptionId on PHONE_STATE=IDLE
+        // broadcasts, check across ALL active SIM slots — if SIM 2 (or SIM 1) is STILL ringing or
+        // in a call, do NOT cancel the active AI receptionist!
+        if ((activeRealCallRingLock || _sessionState.value.isActive) &&
+            DualSimCallMonitor.isAnySimRingingOrOffHook(appContext)
+        ) {
+            Log.d(TAG, "Ignoring spurious IDLE event because another SIM is still ringing/off-hook.")
+            return
+        }
+
         val current = _sessionState.value
         enableSpeakerphone(appContext, false)
         voiceManager?.stopListening()
@@ -217,10 +332,13 @@ object QuietRelayCallReceptionistCoordinator {
             }
         } else {
             activeJob?.cancel()
+            prefetchedOpeningTurn?.cancel()
+            prefetchedOpeningTurn = null
             _sessionState.value = CallReceptionistSessionState()
         }
         autoAnswerTriggeredForCurrentCall = false
         activeRealCallRingLock = false
+        activeCallSubscriptionId = null
     }
 
     /**
@@ -248,6 +366,19 @@ object QuietRelayCallReceptionistCoordinator {
             val settings = repository.getCurrentSettings()
             val cleanName = callerName.trim().ifBlank { "Incoming Caller" }
             val cleanPhone = phoneNumber.trim().ifBlank { "+1 555-0188" }
+
+            prefetchedOpeningTurn?.cancel()
+            prefetchedOpeningTurn = scope.async {
+                runCatching {
+                    QuietRelayAiEngine.conductCallReceptionistTurn(
+                        callerName = cleanName,
+                        phoneNumber = cleanPhone,
+                        transcriptHistory = emptyList(),
+                        latestCallerUtterance = null,
+                        settings = settings
+                    )
+                }
+            }
 
             _sessionState.value = CallReceptionistSessionState(
                 isActive = true,
@@ -289,6 +420,22 @@ object QuietRelayCallReceptionistCoordinator {
         }
     }
 
+    fun retryOpeningTurn(context: Context) {
+        val current = _sessionState.value
+        if (!current.isActive) return
+        val appContext = context.applicationContext
+        activeJob?.cancel()
+        prefetchedOpeningTurn?.cancel()
+        prefetchedOpeningTurn = null
+        activeJob = scope.launch {
+            configureAppCheck(appContext, null)
+            if (current.isRealPhoneCall) {
+                enableSpeakerphone(appContext, true)
+            }
+            runOpeningAiTurn(appContext, autoListenAfterSpeech = current.isRealPhoneCall)
+        }
+    }
+
     private suspend fun runOpeningAiTurn(
         appContext: Context,
         autoListenAfterSpeech: Boolean
@@ -304,13 +451,106 @@ object QuietRelayCallReceptionistCoordinator {
         )
 
         try {
-            val turn = QuietRelayAiEngine.conductCallReceptionistTurn(
-                callerName = current.callerName,
-                phoneNumber = current.phoneNumber,
-                transcriptHistory = emptyList(),
-                latestCallerUtterance = null,
-                settings = settings
-            )
+            // 1. Consume the Gemini greeting pre-generated during the ringing countdown if ready
+            val prefetchedDeferred = prefetchedOpeningTurn
+            prefetchedOpeningTurn = null
+            val prefetchedTurn = try {
+                prefetchedDeferred?.await()?.getOrNull()?.takeIf { it.aiSpokenReply.isNotBlank() }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Prefetched opening greeting was unavailable; checking live/cached", e)
+                null
+            }
+
+            val hasInternet = DualSimCallMonitor.isInternetAvailable(appContext)
+            var usedOfflineCachedKit = false
+
+            // 2. If not pre-fetched: call live Gemini when internet is active; if Dual-SIM paused
+            // mobile data (or live Gemini hits a network drop), seamlessly speak the genuine
+            // Gemini-generated greeting cached in DataStore while online!
+            val turn = when {
+                prefetchedTurn != null -> prefetchedTurn
+
+                !hasInternet && settings.cachedOpeningGreeting.isNotBlank() -> {
+                    usedOfflineCachedKit = true
+                    Log.d(TAG, "Mobile data paused during call — using cached Gemini opening greeting.")
+                    CallReceptionistTurnResponse(
+                        aiSpokenReply = settings.cachedOpeningGreeting,
+                        callPurpose = "Waiting for caller to explain why they called.",
+                        notificationHeadline = "Call answered by QuietRelay AI",
+                        intentCategory = IntentCategory.FOLLOW_UP,
+                        urgencyScore = 5,
+                        shouldEscalate = false,
+                        conversationComplete = false
+                    )
+                }
+
+                else -> try {
+                    QuietRelayAiEngine.conductCallReceptionistTurn(
+                        callerName = current.callerName,
+                        phoneNumber = current.phoneNumber,
+                        transcriptHistory = emptyList(),
+                        latestCallerUtterance = null,
+                        settings = settings
+                    )
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (firstError: Exception) {
+                    Log.w(TAG, "First live opening turn failed; checking network/cached Gemini kit", firstError)
+                    if (DualSimCallMonitor.isInternetAvailable(appContext)) {
+                        try {
+                            delay(1000L)
+                            QuietRelayAiEngine.conductCallReceptionistTurn(
+                                callerName = current.callerName,
+                                phoneNumber = current.phoneNumber,
+                                transcriptHistory = emptyList(),
+                                latestCallerUtterance = null,
+                                settings = settings
+                            )
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (retryError: Exception) {
+                            if (settings.cachedOpeningGreeting.isNotBlank()) {
+                                usedOfflineCachedKit = true
+                                CallReceptionistTurnResponse(
+                                    aiSpokenReply = settings.cachedOpeningGreeting,
+                                    callPurpose = "Waiting for caller to explain why they called.",
+                                    notificationHeadline = "Call answered by QuietRelay AI",
+                                    intentCategory = IntentCategory.FOLLOW_UP,
+                                    urgencyScore = 5,
+                                    shouldEscalate = false,
+                                    conversationComplete = false
+                                )
+                            } else {
+                                throw retryError
+                            }
+                        }
+                    } else if (settings.cachedOpeningGreeting.isNotBlank()) {
+                        usedOfflineCachedKit = true
+                        CallReceptionistTurnResponse(
+                            aiSpokenReply = settings.cachedOpeningGreeting,
+                            callPurpose = "Waiting for caller to explain why they called.",
+                            notificationHeadline = "Call answered by QuietRelay AI",
+                            intentCategory = IntentCategory.FOLLOW_UP,
+                            urgencyScore = 5,
+                            shouldEscalate = false,
+                            conversationComplete = false
+                        )
+                    } else {
+                        throw firstError
+                    }
+                }
+            }
+
+            // Refresh cached opening greeting whenever live Gemini succeeds
+            if (!usedOfflineCachedKit && turn.aiSpokenReply.isNotBlank()) {
+                repository.settingsStore.saveCachedOfflineCallKit(
+                    openingGreeting = turn.aiSpokenReply,
+                    closingReply = settings.cachedClosingReply,
+                    fingerprint = settings.callKitFingerprint
+                )
+            }
 
             val aiLine = CallTranscriptLine(isAi = true, text = turn.aiSpokenReply)
             _sessionState.value = _sessionState.value.copy(
@@ -320,7 +560,12 @@ object QuietRelayCallReceptionistCoordinator {
                 notificationHeadline = turn.notificationHeadline,
                 intentCategory = turn.intentCategory,
                 urgencyScore = turn.urgencyScore,
-                shouldEscalate = turn.shouldEscalate
+                shouldEscalate = turn.shouldEscalate,
+                errorMessage = if (usedOfflineCachedKit) {
+                    "Mobile data paused by SIM call — speaking saved Gemini greeting"
+                } else {
+                    null
+                }
             )
 
             if (current.isRealPhoneCall) {
@@ -341,7 +586,14 @@ object QuietRelayCallReceptionistCoordinator {
                             phase = CallReceptionistPhase.LISTENING_FOR_CALLER
                         )
                         if (autoListenAfterSpeech) {
-                            listenForCallerVoice(appContext)
+                            scope.launch {
+                                delay(350L) // Brief acoustic guard so loudspeaker tail doesn't echo into mic
+                                if (_sessionState.value.isActive &&
+                                    _sessionState.value.phase == CallReceptionistPhase.LISTENING_FOR_CALLER
+                                ) {
+                                    listenForCallerVoice(appContext)
+                                }
+                            }
                         }
                     }
                 }
@@ -350,7 +602,7 @@ object QuietRelayCallReceptionistCoordinator {
             Log.e(TAG, "Opening receptionist turn timed out", e)
             _sessionState.value = _sessionState.value.copy(
                 phase = CallReceptionistPhase.ERROR,
-                errorMessage = "AI receptionist timed out. Try again."
+                errorMessage = "AI receptionist timed out. Tap Retry AI."
             )
         } catch (e: CancellationException) {
             throw e
@@ -358,7 +610,7 @@ object QuietRelayCallReceptionistCoordinator {
             Log.e(TAG, "Opening receptionist turn failed", e)
             _sessionState.value = _sessionState.value.copy(
                 phase = CallReceptionistPhase.ERROR,
-                errorMessage = e.localizedMessage ?: "Failed to start AI receptionist."
+                errorMessage = QuietRelayAiEngine.describeError(e, "Failed to start AI receptionist.")
             )
         }
     }
@@ -422,13 +674,46 @@ object QuietRelayCallReceptionistCoordinator {
                 val repository = QuietRelayRepository.getInstance(appContext)
                 val settings = repository.getCurrentSettings()
 
-                val turn = QuietRelayAiEngine.conductCallReceptionistTurn(
-                    callerName = current.callerName,
-                    phoneNumber = current.phoneNumber,
-                    transcriptHistory = updatedTranscript,
-                    latestCallerUtterance = cleanText,
-                    settings = settings
-                )
+                val hasInternet = DualSimCallMonitor.isInternetAvailable(appContext)
+                val turn = if (!hasInternet && settings.cachedClosingReply.isNotBlank()) {
+                    Log.d(TAG, "Mobile data paused during caller reply — using cached Gemini closing reply.")
+                    CallReceptionistTurnResponse(
+                        aiSpokenReply = settings.cachedClosingReply,
+                        callPurpose = cleanText,
+                        notificationHeadline = "${current.callerName}: ${cleanText.take(44)}",
+                        intentCategory = IntentCategory.FOLLOW_UP,
+                        urgencyScore = 6,
+                        shouldEscalate = false,
+                        conversationComplete = true
+                    )
+                } else {
+                    try {
+                        QuietRelayAiEngine.conductCallReceptionistTurn(
+                            callerName = current.callerName,
+                            phoneNumber = current.phoneNumber,
+                            transcriptHistory = updatedTranscript,
+                            latestCallerUtterance = cleanText,
+                            settings = settings
+                        )
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (networkErr: Exception) {
+                        if (settings.cachedClosingReply.isNotBlank()) {
+                            Log.w(TAG, "Live reply failed during call; speaking cached Gemini closing", networkErr)
+                            CallReceptionistTurnResponse(
+                                aiSpokenReply = settings.cachedClosingReply,
+                                callPurpose = cleanText,
+                                notificationHeadline = "${current.callerName}: ${cleanText.take(44)}",
+                                intentCategory = IntentCategory.FOLLOW_UP,
+                                urgencyScore = 6,
+                                shouldEscalate = false,
+                                conversationComplete = true
+                            )
+                        } else {
+                            throw networkErr
+                        }
+                    }
+                }
 
                 val nextTranscript = updatedTranscript + CallTranscriptLine(
                     isAi = true,
@@ -466,7 +751,14 @@ object QuietRelayCallReceptionistCoordinator {
                                 phase = CallReceptionistPhase.LISTENING_FOR_CALLER
                             )
                             if (_sessionState.value.isRealPhoneCall) {
-                                listenForCallerVoice(appContext)
+                                scope.launch {
+                                    delay(350L)
+                                    if (_sessionState.value.isActive &&
+                                        _sessionState.value.phase == CallReceptionistPhase.LISTENING_FOR_CALLER
+                                    ) {
+                                        listenForCallerVoice(appContext)
+                                    }
+                                }
                             }
                         }
                     }
@@ -483,7 +775,7 @@ object QuietRelayCallReceptionistCoordinator {
                 Log.e(TAG, "Receptionist turn failed", e)
                 _sessionState.value = _sessionState.value.copy(
                     phase = CallReceptionistPhase.LISTENING_FOR_CALLER,
-                    errorMessage = e.localizedMessage ?: "Couldn't generate AI response."
+                    errorMessage = QuietRelayAiEngine.describeError(e, "Couldn't generate AI response.")
                 )
             }
         }
@@ -494,6 +786,8 @@ object QuietRelayCallReceptionistCoordinator {
         voiceManager?.stopListening()
         voiceManager?.stopSpeaking()
         activeJob?.cancel()
+        prefetchedOpeningTurn?.cancel()
+        prefetchedOpeningTurn = null
         QuietRelayCallReceptionistService.stop(appContext)
         scope.launch {
             finalizeCallAndNotifyUser(appContext)
@@ -504,8 +798,11 @@ object QuietRelayCallReceptionistCoordinator {
         voiceManager?.stopListening()
         voiceManager?.stopSpeaking()
         activeJob?.cancel()
+        prefetchedOpeningTurn?.cancel()
+        prefetchedOpeningTurn = null
         activeRealCallRingLock = false
         autoAnswerTriggeredForCurrentCall = false
+        activeCallSubscriptionId = null
         _sessionState.value = CallReceptionistSessionState()
     }
 
@@ -523,6 +820,7 @@ object QuietRelayCallReceptionistCoordinator {
         }
         activeRealCallRingLock = false
         autoAnswerTriggeredForCurrentCall = false
+        activeCallSubscriptionId = null
 
         val repository = QuietRelayRepository.getInstance(appContext)
         val settings = repository.getCurrentSettings()
@@ -624,7 +922,12 @@ object QuietRelayCallReceptionistCoordinator {
         try {
             val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
             if (enabled) {
-                audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+                // Respect Telecom's MODE_IN_CALL during real cellular calls; only switch to
+                // MODE_IN_COMMUNICATION if the audio system is still in MODE_NORMAL.
+                if (audioManager.mode == AudioManager.MODE_NORMAL) {
+                    audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+                    changedAudioModeForCall = true
+                }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                     val speaker = audioManager.availableCommunicationDevices.firstOrNull {
                         it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
@@ -634,17 +937,36 @@ object QuietRelayCallReceptionistCoordinator {
                     }
                 }
                 audioManager.isSpeakerphoneOn = true
-                val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_VOICE_CALL)
-                val targetVol = (maxVol * 0.85f).toInt().coerceAtLeast(1)
-                if (audioManager.getStreamVolume(AudioManager.STREAM_VOICE_CALL) < targetVol) {
-                    audioManager.setStreamVolume(AudioManager.STREAM_VOICE_CALL, targetVol, 0)
+
+                // Boost loudspeaker TTS (STREAM_MUSIC) and caller downlink (STREAM_VOICE_CALL)
+                val maxMusic = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+                val currentMusic = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+                if (previousMusicVolume == null) {
+                    previousMusicVolume = currentMusic
+                }
+                val targetMusic = (maxMusic * 0.90f).toInt().coerceAtLeast(1)
+                if (currentMusic < targetMusic) {
+                    audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, targetMusic, 0)
+                }
+
+                val maxCall = audioManager.getStreamMaxVolume(AudioManager.STREAM_VOICE_CALL)
+                val targetCall = (maxCall * 0.85f).toInt().coerceAtLeast(1)
+                if (audioManager.getStreamVolume(AudioManager.STREAM_VOICE_CALL) < targetCall) {
+                    audioManager.setStreamVolume(AudioManager.STREAM_VOICE_CALL, targetCall, 0)
                 }
             } else {
+                previousMusicVolume?.let { prev ->
+                    audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, prev, 0)
+                    previousMusicVolume = null
+                }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                     audioManager.clearCommunicationDevice()
                 }
                 audioManager.isSpeakerphoneOn = false
-                audioManager.mode = AudioManager.MODE_NORMAL
+                if (changedAudioModeForCall) {
+                    audioManager.mode = AudioManager.MODE_NORMAL
+                    changedAudioModeForCall = false
+                }
             }
         } catch (e: Exception) {
             Log.w(TAG, "Could not adjust speakerphone", e)
