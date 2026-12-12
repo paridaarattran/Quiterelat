@@ -1,13 +1,9 @@
 package com.example.service
 
-import android.Manifest
-import android.content.pm.PackageManager
 import android.os.Build
 import android.telecom.Call
 import android.telecom.CallScreeningService
-import android.telephony.SmsManager
 import android.util.Log
-import androidx.core.content.ContextCompat
 import com.example.ai.QuietRelayAiEngine
 import com.example.data.AssistantSettings
 import com.example.data.IntentCategory
@@ -164,27 +160,10 @@ class QuietRelayCallScreeningService : CallScreeningService() {
                 isRepeatCall = isRepeatCall
             )
 
-            val shouldSkipSpamSms = analysis.intentCategory == IntentCategory.SPAM
-            var action = InteractionAction.SCREENED_SILENT
-
-            val cooldownKey = "call_${phoneNumber.ifBlank { callerName }}"
-            val withinCooldown = repository.isWithinReplyCooldown(cooldownKey, settings.cooldownMinutes)
-
-            if (!shouldSkipSpamSms &&
-                !withinCooldown &&
-                settings.autoSendMissedCallSms &&
-                phoneNumber.isNotBlank() &&
-                analysis.suggestedReply.isNotBlank() &&
-                trySendSms(phoneNumber, analysis.suggestedReply)
-            ) {
-                repository.markAutoReplySent(cooldownKey)
-                action = if (analysis.shouldEscalate) {
-                    InteractionAction.ESCALATED
-                } else {
-                    InteractionAction.AUTO_REPLIED
-                }
-            } else if (analysis.shouldEscalate) {
-                action = InteractionAction.ESCALATED
+            val action = if (analysis.shouldEscalate) {
+                InteractionAction.ESCALATED
+            } else {
+                InteractionAction.SCREENED_SILENT
             }
 
             repository.insertLog(
@@ -228,41 +207,12 @@ class QuietRelayCallScreeningService : CallScreeningService() {
                     context = applicationContext,
                     senderName = callerName,
                     contactIdentifier = phoneNumber,
-                    actionLabel = if (action == InteractionAction.AUTO_REPLIED) "SMS Auto-Sent" else "Call Screened",
+                    actionLabel = "Call Screened • Draft Ready",
                     replyText = analysis.suggestedReply
                 )
             }
         } catch (e: Exception) {
             Log.e(TAG, "AI analysis failed for screened call from $callerName", e)
-        }
-    }
-
-    private fun trySendSms(phoneNumber: String, message: String): Boolean {
-        val granted = ContextCompat.checkSelfPermission(
-            applicationContext,
-            Manifest.permission.SEND_SMS
-        ) == PackageManager.PERMISSION_GRANTED
-        if (!granted) return false
-
-        return try {
-            val smsManager = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                applicationContext.getSystemService(SmsManager::class.java)
-            } else {
-                @Suppress("DEPRECATION")
-                SmsManager.getDefault()
-            } ?: return false
-
-            val parts = smsManager.divideMessage(message)
-            if (parts.size > 1) {
-                smsManager.sendMultipartTextMessage(phoneNumber, null, parts, null, null)
-            } else {
-                smsManager.sendTextMessage(phoneNumber, null, message, null, null)
-            }
-            Log.d(TAG, "Contextual SMS sent to $phoneNumber")
-            true
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to send SMS to $phoneNumber", e)
-            false
         }
     }
 

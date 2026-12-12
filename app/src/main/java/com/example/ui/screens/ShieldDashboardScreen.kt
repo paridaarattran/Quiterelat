@@ -113,8 +113,6 @@ fun ShieldDashboardScreen(
     onDismissVoiceCard: () -> Unit,
     onRequestCallScreeningRole: () -> Unit,
     onRequestAutoAnswerPermissions: () -> Unit,
-    onOpenNotificationAccess: () -> Unit,
-    onRequestSmsPermission: () -> Unit,
     onRequestPostNotifications: () -> Unit,
     onStartCallPickup: () -> Unit,
     onOpenLiveSimulator: () -> Unit,
@@ -531,45 +529,17 @@ fun ShieldDashboardScreen(
                     )
 
                     SystemBindingRow(
-                        icon = Icons.Filled.Sms,
-                        title = "Message Auto-Reply Access",
-                        subtitle = if (systemAccess.notificationListenerEnabled) {
-                            "Active • Reads & direct-replies to incoming messages"
-                        } else {
-                            "Allow Notification Access for WhatsApp, SMS & Slack"
-                        },
-                        isReady = systemAccess.notificationListenerEnabled,
-                        actionLabel = if (systemAccess.notificationListenerEnabled) "Active" else "Open",
-                        testTag = "enable_notification_access_button",
-                        onClick = onOpenNotificationAccess
-                    )
-
-                    SystemBindingRow(
                         icon = Icons.Filled.NotificationsActive,
-                        title = "Urgent Escalation Alerts",
+                        title = "Call Purpose & Urgent Alerts",
                         subtitle = if (systemAccess.postNotificationsGranted) {
-                            "Active • Breaks through for high-urgency callers"
+                            "Active • Notifies you why callers called with one-tap Call Back & SMS"
                         } else {
-                            "Allow notifications for priority caller alerts"
+                            "Allow notifications for call purpose reports & priority alerts"
                         },
                         isReady = systemAccess.postNotificationsGranted,
                         actionLabel = if (systemAccess.postNotificationsGranted) "Allowed" else "Allow",
                         testTag = "enable_notifications_button",
                         onClick = onRequestPostNotifications
-                    )
-
-                    SystemBindingRow(
-                        icon = Icons.Filled.AutoAwesome,
-                        title = "Missed-Call Auto SMS (Optional)",
-                        subtitle = if (systemAccess.sendSmsGranted) {
-                            "SMS permission granted for automatic callback texts"
-                        } else {
-                            "Optional • Sends AI SMS automatically after screened calls"
-                        },
-                        isReady = systemAccess.sendSmsGranted,
-                        actionLabel = if (systemAccess.sendSmsGranted) "Granted" else "Grant",
-                        testTag = "enable_sms_button",
-                        onClick = onRequestSmsPermission
                     )
                 }
             }

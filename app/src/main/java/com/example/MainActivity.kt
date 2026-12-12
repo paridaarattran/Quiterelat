@@ -173,19 +173,6 @@ private fun QuietRelayApp(viewModel: QuietRelayViewModel) {
         }
     }
 
-    val smsPermissionLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestPermission()
-    ) { granted ->
-        viewModel.refreshSystemAccess()
-        if (granted) {
-            viewModel.setAutoSendMissedCallSms(true)
-            viewModel.showMessage("SMS permission granted for screened calls")
-        } else {
-            viewModel.setAutoSendMissedCallSms(false)
-            viewModel.showMessage("SMS permission declined — QuietRelay will draft replies instead")
-        }
-    }
-
     val postNotifLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
@@ -264,22 +251,6 @@ private fun QuietRelayApp(viewModel: QuietRelayViewModel) {
             callScreeningRoleLauncher.launch(roleIntent)
         } else {
             viewModel.showMessage("Call Screening role requires Android 10 or newer")
-        }
-    }
-
-    val openNotificationAccess: () -> Unit = {
-        try {
-            context.startActivity(SystemAccessChecker.createNotificationListenerSettingsIntent())
-        } catch (_: Exception) {
-            viewModel.showMessage("Open Settings > Special App Access > Notification Access to enable QuietRelay")
-        }
-    }
-
-    val requestSmsPermission: () -> Unit = {
-        if (systemAccess.sendSmsGranted) {
-            viewModel.showMessage("SMS permission is already granted")
-        } else {
-            smsPermissionLauncher.launch(Manifest.permission.SEND_SMS)
         }
     }
 
@@ -405,8 +376,6 @@ private fun QuietRelayApp(viewModel: QuietRelayViewModel) {
                             onDismissVoiceCard = viewModel::dismissVoiceCard,
                             onRequestCallScreeningRole = requestCallScreening,
                             onRequestAutoAnswerPermissions = requestAutoAnswerPermissions,
-                            onOpenNotificationAccess = openNotificationAccess,
-                            onRequestSmsPermission = requestSmsPermission,
                             onRequestPostNotifications = requestPostNotifications,
                             onStartCallPickup = { showStartCallPickupDialog = true },
                             onOpenLiveSimulator = { currentTab = QuietRelayTab.SIMULATOR }
@@ -480,14 +449,6 @@ private fun QuietRelayApp(viewModel: QuietRelayViewModel) {
                                 }
                             },
                             onSetAutoAnswerDelaySeconds = viewModel::setAutoAnswerDelaySeconds,
-                            onSetAutoSendMessages = viewModel::setAutoSendMessages,
-                            onSetAutoSendMissedCallSms = { enabled ->
-                                if (enabled && !systemAccess.sendSmsGranted) {
-                                    smsPermissionLauncher.launch(Manifest.permission.SEND_SMS)
-                                } else {
-                                    viewModel.setAutoSendMissedCallSms(enabled)
-                                }
-                            },
                             onSetRepeatCallBreakthrough = viewModel::setRepeatCallBreakthrough,
                             onSetEscalateUrgentAlerts = viewModel::setEscalateUrgentAlerts,
                             onSetIncludeAiSignature = viewModel::setIncludeAiSignature,

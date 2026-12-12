@@ -2,20 +2,16 @@ package com.example.service
 
 import android.Manifest
 import android.app.role.RoleManager
-import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
-import android.provider.Settings
 import androidx.core.content.ContextCompat
 
 data class SystemAccessStatus(
     val callScreeningEnabled: Boolean = false,
     val callScreeningSupported: Boolean = true,
-    val notificationListenerEnabled: Boolean = false,
-    val sendSmsGranted: Boolean = false,
     val postNotificationsGranted: Boolean = true,
     val recordAudioGranted: Boolean = false,
     val answerCallsGranted: Boolean = false,
@@ -27,11 +23,6 @@ object SystemAccessChecker {
     fun checkStatus(context: Context): SystemAccessStatus {
         val callScreeningSupported = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
         val callScreeningEnabled = isCallScreeningRoleHeld(context)
-        val notificationListenerEnabled = isNotificationListenerEnabled(context)
-        val sendSmsGranted = ContextCompat.checkSelfPermission(
-            context,
-            Manifest.permission.SEND_SMS
-        ) == PackageManager.PERMISSION_GRANTED
         val recordAudioGranted = ContextCompat.checkSelfPermission(
             context,
             Manifest.permission.RECORD_AUDIO
@@ -60,8 +51,6 @@ object SystemAccessChecker {
         return SystemAccessStatus(
             callScreeningEnabled = callScreeningEnabled,
             callScreeningSupported = callScreeningSupported,
-            notificationListenerEnabled = notificationListenerEnabled,
-            sendSmsGranted = sendSmsGranted,
             postNotificationsGranted = postNotificationsGranted,
             recordAudioGranted = recordAudioGranted,
             answerCallsGranted = answerCallsGranted,
@@ -83,27 +72,6 @@ object SystemAccessChecker {
             roleManager.createRequestRoleIntent(RoleManager.ROLE_CALL_SCREENING)
         } else {
             null
-        }
-    }
-
-    fun isNotificationListenerEnabled(context: Context): Boolean {
-        val flat = Settings.Secure.getString(
-            context.contentResolver,
-            "enabled_notification_listeners"
-        ) ?: return false
-        val expectedComponent = ComponentName(
-            context,
-            QuietRelayNotificationService::class.java
-        ).flattenToString()
-        return flat.split(":").any {
-            it.equals(expectedComponent, ignoreCase = true) ||
-                it.contains(context.packageName, ignoreCase = true)
-        }
-    }
-
-    fun createNotificationListenerSettingsIntent(): Intent {
-        return Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS).apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
     }
 

@@ -73,8 +73,6 @@ fun RulesAndVipsScreen(
     onSetAutoSpeakVoiceResponses: (Boolean) -> Unit,
     onSetAutoAnswerCalls: (Boolean) -> Unit,
     onSetAutoAnswerDelaySeconds: (Int) -> Unit,
-    onSetAutoSendMessages: (Boolean) -> Unit,
-    onSetAutoSendMissedCallSms: (Boolean) -> Unit,
     onSetRepeatCallBreakthrough: (Boolean) -> Unit,
     onSetEscalateUrgentAlerts: (Boolean) -> Unit,
     onSetIncludeAiSignature: (Boolean) -> Unit,
@@ -300,30 +298,6 @@ fun RulesAndVipsScreen(
                                 }
                             }
                         }
-
-                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-
-                        RuleToggleRow(
-                            title = "Auto-Reply to Incoming Messages",
-                            subtitle = "Dispatches contextual replies via Notification Direct Reply (WhatsApp, SMS, Slack)",
-                            checked = settings.autoSendMessageReplies,
-                            testTag = "rule_auto_reply_messages",
-                            onCheckedChange = onSetAutoSendMessages
-                        )
-
-                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-
-                        RuleToggleRow(
-                            title = "Auto-Send SMS on Screened Calls",
-                            subtitle = if (systemAccess.sendSmsGranted) {
-                                "Automatically texts screened callers using your active busy context"
-                            } else {
-                                "Requires SMS permission when toggled on"
-                            },
-                            checked = settings.autoSendMissedCallSms,
-                            testTag = "rule_auto_sms_calls",
-                            onCheckedChange = onSetAutoSendMissedCallSms
-                        )
 
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
