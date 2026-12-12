@@ -25,7 +25,7 @@ class QuietRelayPhoneStateReceiver : BroadcastReceiver() {
             }
 
             TelephonyManager.EXTRA_STATE_OFFHOOK -> {
-                QuietRelayCallReceptionistCoordinator.onRealCallOffHook()
+                QuietRelayCallReceptionistCoordinator.onRealCallOffHook(context)
             }
 
             TelephonyManager.EXTRA_STATE_IDLE -> {

@@ -5,6 +5,7 @@ import android.telecom.Call
 import android.telecom.CallScreeningService
 import android.util.Log
 import com.example.ai.QuietRelayAiEngine
+import com.example.ai.configureAppCheck
 import com.example.data.AssistantSettings
 import com.example.data.IntentCategory
 import com.example.data.InteractionAction
@@ -106,10 +107,15 @@ class QuietRelayCallScreeningService : CallScreeningService() {
             }
 
             // 3. If Auto-Answer AI Call Receptionist is enabled and permitted, let the call ring
-            // so QuietRelayPhoneStateReceiver can automatically pick up after the configured delay
-            // and converse with the caller to find out why they are calling.
+            // and immediately start QuietRelayCallReceptionistCoordinator with the real caller info
+            // so it automatically picks up after the configured delay and learns why they called.
             val access = SystemAccessChecker.checkStatus(applicationContext)
             if (settings.autoAnswerUnansweredCalls && access.answerCallsGranted && access.readPhoneStateGranted) {
+                QuietRelayCallReceptionistCoordinator.onRealCallRinging(
+                    context = applicationContext,
+                    incomingNumber = phoneNumber,
+                    callerDisplayName = callerDisplayName
+                )
                 respondToCall(callDetails, CallResponse.Builder().build())
                 return@launch
             }
@@ -143,6 +149,7 @@ class QuietRelayCallScreeningService : CallScreeningService() {
         isRepeatCall: Boolean
     ) {
         try {
+            configureAppCheck(applicationContext, null)
             val callContext = buildString {
                 append("Incoming phone call while user is ${settings.activeMode.title}. ")
                 if (isRepeatCall) append("Caller has called multiple times recently. ")

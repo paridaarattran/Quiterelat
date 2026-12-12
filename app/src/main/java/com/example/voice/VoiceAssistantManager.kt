@@ -56,6 +56,7 @@ class VoiceAssistantManager(context: Context) {
         val language: AssistantLanguage,
         val voiceStyle: VoiceStyle,
         val preferredVoiceName: String,
+        val forPhoneCall: Boolean,
         val onComplete: (() -> Unit)?
     )
 
@@ -92,7 +93,14 @@ class VoiceAssistantManager(context: Context) {
                     refreshVoicesForLanguage(AssistantLanguage.AUTO_DETECT)
                     pendingSpeech?.let { req ->
                         pendingSpeech = null
-                        speak(req.text, req.language, req.voiceStyle, req.preferredVoiceName, req.onComplete)
+                        speak(
+                            text = req.text,
+                            language = req.language,
+                            voiceStyle = req.voiceStyle,
+                            preferredVoiceName = req.preferredVoiceName,
+                            forPhoneCall = req.forPhoneCall,
+                            onComplete = req.onComplete
+                        )
                     }
                 } else {
                     Log.e(TAG, "TextToSpeech initialization failed with status: $status")
@@ -140,6 +148,7 @@ class VoiceAssistantManager(context: Context) {
         language: AssistantLanguage,
         voiceStyle: VoiceStyle,
         preferredVoiceName: String = "",
+        forPhoneCall: Boolean = false,
         onComplete: (() -> Unit)? = null
     ) {
         val cleanText = text.trim()
@@ -149,7 +158,7 @@ class VoiceAssistantManager(context: Context) {
         }
 
         if (!ttsReady || tts == null) {
-            pendingSpeech = PendingSpeech(cleanText, language, voiceStyle, preferredVoiceName, onComplete)
+            pendingSpeech = PendingSpeech(cleanText, language, voiceStyle, preferredVoiceName, forPhoneCall, onComplete)
             if (tts == null) initTts()
             return
         }
@@ -160,6 +169,22 @@ class VoiceAssistantManager(context: Context) {
                 Locale.getDefault()
             } else {
                 Locale.forLanguageTag(language.bcp47Tag)
+            }
+
+            try {
+                val usage = if (forPhoneCall) {
+                    android.media.AudioAttributes.USAGE_VOICE_COMMUNICATION
+                } else {
+                    android.media.AudioAttributes.USAGE_ASSISTANT
+                }
+                engine.setAudioAttributes(
+                    android.media.AudioAttributes.Builder()
+                        .setUsage(usage)
+                        .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build()
+                )
+            } catch (e: Exception) {
+                Log.w(TAG, "Could not set TTS AudioAttributes", e)
             }
 
             var appliedCustomVoice = false
@@ -191,7 +216,18 @@ class VoiceAssistantManager(context: Context) {
             if (onComplete != null) {
                 utteranceCallbacks[utteranceId] = onComplete
             }
-            engine.speak(cleanText, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
+            val params = Bundle().apply {
+                putInt(
+                    TextToSpeech.Engine.KEY_PARAM_STREAM,
+                    if (forPhoneCall) {
+                        android.media.AudioManager.STREAM_VOICE_CALL
+                    } else {
+                        android.media.AudioManager.STREAM_MUSIC
+                    }
+                )
+                putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 1.0f)
+            }
+            engine.speak(cleanText, TextToSpeech.QUEUE_FLUSH, params, utteranceId)
         }
     }
 

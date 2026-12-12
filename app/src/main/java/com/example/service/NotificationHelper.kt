@@ -16,7 +16,7 @@ import com.example.R
 
 object NotificationHelper {
 
-    private const val CHANNEL_URGENT = "quietrelay_urgent_escalations"
+    const val CHANNEL_URGENT = "quietrelay_urgent_escalations"
     private const val CHANNEL_ACTIVITY = "quietrelay_activity_summaries"
 
     fun ensureChannels(context: Context) {

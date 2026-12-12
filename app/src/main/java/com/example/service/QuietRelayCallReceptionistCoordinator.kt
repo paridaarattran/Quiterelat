@@ -4,12 +4,14 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.content.Context
 import android.content.pm.PackageManager
+import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.os.Build
 import android.telecom.TelecomManager
 import android.util.Log
 import androidx.core.content.ContextCompat
 import com.example.ai.QuietRelayAiEngine
+import com.example.ai.configureAppCheck
 import com.example.data.AssistantLanguage
 import com.example.data.CallTranscriptLine
 import com.example.data.IntentCategory
@@ -65,8 +67,12 @@ object QuietRelayCallReceptionistCoordinator {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var activeJob: Job? = null
     private var voiceManager: VoiceAssistantManager? = null
-    private var callerAnsweredManually = false
+
+    @Volatile
     private var autoAnswerTriggeredForCurrentCall = false
+
+    @Volatile
+    private var activeRealCallRingLock = false
 
     private val _sessionState = MutableStateFlow(CallReceptionistSessionState())
     val sessionState: StateFlow<CallReceptionistSessionState> = _sessionState.asStateFlow()
@@ -78,37 +84,71 @@ object QuietRelayCallReceptionistCoordinator {
     }
 
     /**
-     * Triggered by QuietRelayPhoneStateReceiver when a real incoming phone call rings.
-     * Waits the configured autoAnswerDelaySeconds; if still unanswered, automatically answers
-     * the call via TelecomManager, activates speakerphone, speaks with the caller in the chosen
-     * language, extracts the purpose of the call, and notifies the user.
+     * Triggered by QuietRelayCallScreeningService AND/OR QuietRelayPhoneStateReceiver when a
+     * real incoming phone call rings. Deduplicates multiple RINGING events so Android's duplicate
+     * broadcasts never reset or cancel the active pickup countdown.
      */
-    fun onRealCallRinging(context: Context, incomingNumber: String?) {
+    fun onRealCallRinging(
+        context: Context,
+        incomingNumber: String?,
+        callerDisplayName: String? = null
+    ) {
         val appContext = context.applicationContext
-        val phoneNumber = incomingNumber?.takeIf { it.isNotBlank() } ?: "Incoming Caller"
-        callerAnsweredManually = false
+        val cleanPhone = incomingNumber?.trim()?.takeIf { it.isNotBlank() }
+        val cleanName = callerDisplayName?.trim()?.takeIf { it.isNotBlank() }
+
+        // Deduplicate: Android fires PHONE_STATE=RINGING twice and CallScreeningService also calls this
+        val existing = _sessionState.value
+        if (activeRealCallRingLock || (existing.isActive && existing.isRealPhoneCall)) {
+            if (cleanPhone != null && (existing.phoneNumber.isBlank() || existing.phoneNumber == "Incoming Caller")) {
+                _sessionState.value = existing.copy(
+                    phoneNumber = cleanPhone,
+                    callerName = cleanName ?: existing.callerName.takeIf { it != "Incoming Caller" } ?: cleanPhone
+                )
+            } else if (cleanName != null && (existing.callerName.isBlank() || existing.callerName == "Incoming Caller")) {
+                _sessionState.value = existing.copy(callerName = cleanName)
+            }
+            return
+        }
+
+        activeRealCallRingLock = true
         autoAnswerTriggeredForCurrentCall = false
+        val phoneNumber = cleanPhone ?: "Incoming Caller"
 
         activeJob?.cancel()
         activeJob = scope.launch {
             val repository = QuietRelayRepository.getInstance(appContext)
             val settings = repository.getCurrentSettings()
             if (!settings.isBusyShieldActive || !settings.autoAnswerUnansweredCalls) {
+                activeRealCallRingLock = false
                 return@launch
             }
 
-            val vip = repository.findMatchingVip(phoneNumber, phoneNumber)
+            val vip = repository.findMatchingVip(cleanName ?: phoneNumber, phoneNumber)
             if (vip != null && vip.allowCallBypass) {
                 Log.d(TAG, "VIP caller $phoneNumber — skipping auto-answer receptionist.")
+                activeRealCallRingLock = false
                 return@launch
             }
 
+            // Pre-initialize Firebase, TTS, and Foreground Service while ringing so AI answers smoothly
+            configureAppCheck(appContext, null)
+            getOrCreateVoiceManager(appContext)
+
+            val resolvedName = vip?.name ?: cleanName ?: phoneNumber
             val delaySec = settings.autoAnswerDelaySeconds.coerceIn(5, 25)
+
+            QuietRelayCallReceptionistService.startOrUpdate(
+                context = appContext,
+                title = "QuietRelay AI • Incoming Call",
+                text = "Will auto-answer $resolvedName in ${delaySec}s (${settings.preferredLanguage.displayName})"
+            )
+
             _sessionState.value = CallReceptionistSessionState(
                 isActive = true,
                 phase = CallReceptionistPhase.RINGING_COUNTDOWN,
                 isRealPhoneCall = true,
-                callerName = vip?.name ?: phoneNumber,
+                callerName = resolvedName,
                 phoneNumber = phoneNumber,
                 language = settings.preferredLanguage,
                 countdownSecondsRemaining = delaySec
@@ -119,9 +159,14 @@ object QuietRelayCallReceptionistCoordinator {
                 delay(1000L)
             }
 
-            // Still unanswered after countdown -> auto-pick up the call!
+            // CRITICAL: Set flag BEFORE acceptRingingCall() so the immediate OFFHOOK broadcast
+            // does NOT mistake our AI pickup for the user manually answering the call!
+            autoAnswerTriggeredForCurrentCall = true
             val answered = tryAcceptRingingCall(appContext)
             if (!answered) {
+                autoAnswerTriggeredForCurrentCall = false
+                activeRealCallRingLock = false
+                QuietRelayCallReceptionistService.stop(appContext)
                 _sessionState.value = _sessionState.value.copy(
                     phase = CallReceptionistPhase.ERROR,
                     errorMessage = "Auto-answer requires Answer Phone Calls permission."
@@ -129,19 +174,30 @@ object QuietRelayCallReceptionistCoordinator {
                 return@launch
             }
 
-            autoAnswerTriggeredForCurrentCall = true
+            val latestCaller = _sessionState.value.callerName
+            QuietRelayCallReceptionistService.startOrUpdate(
+                context = appContext,
+                title = "QuietRelay AI • On Call with $latestCaller",
+                text = "Speaking in ${settings.preferredLanguage.displayName} & detecting call purpose..."
+            )
+
+            delay(900L) // Allow telecom audio path to connect before routing speakerphone
             enableSpeakerphone(appContext, true)
-            delay(800L) // Brief audio settle after telecom pickup
+            delay(400L)
             runOpeningAiTurn(appContext, autoListenAfterSpeech = true)
         }
     }
 
-    fun onRealCallOffHook() {
-        // If the user picked up manually before our countdown ended, cancel the receptionist
+    fun onRealCallOffHook(context: Context? = null) {
+        // If the user picked up manually before our countdown ended, cancel the receptionist cleanly
         if (!autoAnswerTriggeredForCurrentCall) {
-            callerAnsweredManually = true
+            Log.d(TAG, "User answered call manually — canceling AI receptionist countdown.")
+            activeRealCallRingLock = false
             activeJob?.cancel()
+            context?.let { QuietRelayCallReceptionistService.stop(it) }
             _sessionState.value = CallReceptionistSessionState()
+        } else {
+            Log.d(TAG, "Call transitioned to OFFHOOK via QuietRelay AI auto-answer.")
         }
     }
 
@@ -151,6 +207,7 @@ object QuietRelayCallReceptionistCoordinator {
         enableSpeakerphone(appContext, false)
         voiceManager?.stopListening()
         voiceManager?.stopSpeaking()
+        QuietRelayCallReceptionistService.stop(appContext)
 
         if (current.isRealPhoneCall && current.isActive && !current.notificationSent &&
             current.phase != CallReceptionistPhase.RINGING_COUNTDOWN
@@ -163,6 +220,7 @@ object QuietRelayCallReceptionistCoordinator {
             _sessionState.value = CallReceptionistSessionState()
         }
         autoAnswerTriggeredForCurrentCall = false
+        activeRealCallRingLock = false
     }
 
     /**
@@ -180,8 +238,12 @@ object QuietRelayCallReceptionistCoordinator {
         activeJob?.cancel()
         voiceManager?.stopListening()
         voiceManager?.stopSpeaking()
+        activeRealCallRingLock = false
+        autoAnswerTriggeredForCurrentCall = false
 
         activeJob = scope.launch {
+            configureAppCheck(appContext, null)
+            getOrCreateVoiceManager(appContext)
             val repository = QuietRelayRepository.getInstance(appContext)
             val settings = repository.getCurrentSettings()
             val cleanName = callerName.trim().ifBlank { "Incoming Caller" }
@@ -212,11 +274,15 @@ object QuietRelayCallReceptionistCoordinator {
         val appContext = context.applicationContext
         activeJob?.cancel()
         activeJob = scope.launch {
+            configureAppCheck(appContext, null)
             if (current.isRealPhoneCall) {
+                autoAnswerTriggeredForCurrentCall = true
                 if (tryAcceptRingingCall(appContext)) {
-                    autoAnswerTriggeredForCurrentCall = true
+                    delay(800L)
                     enableSpeakerphone(appContext, true)
-                    delay(600L)
+                    delay(300L)
+                } else {
+                    autoAnswerTriggeredForCurrentCall = false
                 }
             }
             runOpeningAiTurn(appContext, autoListenAfterSpeech = current.isRealPhoneCall)
@@ -257,12 +323,17 @@ object QuietRelayCallReceptionistCoordinator {
                 shouldEscalate = turn.shouldEscalate
             )
 
+            if (current.isRealPhoneCall) {
+                enableSpeakerphone(appContext, true)
+            }
+
             val vm = getOrCreateVoiceManager(appContext)
             vm.speak(
                 text = turn.aiSpokenReply,
                 language = settings.preferredLanguage,
                 voiceStyle = settings.voiceStyle,
                 preferredVoiceName = settings.selectedVoiceName,
+                forPhoneCall = current.isRealPhoneCall,
                 onComplete = {
                     val latest = _sessionState.value
                     if (latest.isActive && latest.phase == CallReceptionistPhase.AI_SPEAKING) {
@@ -347,6 +418,7 @@ object QuietRelayCallReceptionistCoordinator {
 
         scope.launch {
             try {
+                configureAppCheck(appContext, null)
                 val repository = QuietRelayRepository.getInstance(appContext)
                 val settings = repository.getCurrentSettings()
 
@@ -382,6 +454,7 @@ object QuietRelayCallReceptionistCoordinator {
                     language = settings.preferredLanguage,
                     voiceStyle = settings.voiceStyle,
                     preferredVoiceName = settings.selectedVoiceName,
+                    forPhoneCall = current.isRealPhoneCall,
                     onComplete = {
                         if (!_sessionState.value.isActive) return@speak
                         if (shouldFinish) {
@@ -421,6 +494,7 @@ object QuietRelayCallReceptionistCoordinator {
         voiceManager?.stopListening()
         voiceManager?.stopSpeaking()
         activeJob?.cancel()
+        QuietRelayCallReceptionistService.stop(appContext)
         scope.launch {
             finalizeCallAndNotifyUser(appContext)
         }
@@ -430,6 +504,8 @@ object QuietRelayCallReceptionistCoordinator {
         voiceManager?.stopListening()
         voiceManager?.stopSpeaking()
         activeJob?.cancel()
+        activeRealCallRingLock = false
+        autoAnswerTriggeredForCurrentCall = false
         _sessionState.value = CallReceptionistSessionState()
     }
 
@@ -443,7 +519,10 @@ object QuietRelayCallReceptionistCoordinator {
         if (current.isRealPhoneCall) {
             tryEndCall(appContext)
             enableSpeakerphone(appContext, false)
+            QuietRelayCallReceptionistService.stop(appContext)
         }
+        activeRealCallRingLock = false
+        autoAnswerTriggeredForCurrentCall = false
 
         val repository = QuietRelayRepository.getInstance(appContext)
         val settings = repository.getCurrentSettings()
@@ -546,8 +625,24 @@ object QuietRelayCallReceptionistCoordinator {
             val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
             if (enabled) {
                 audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    val speaker = audioManager.availableCommunicationDevices.firstOrNull {
+                        it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+                    }
+                    if (speaker != null) {
+                        audioManager.setCommunicationDevice(speaker)
+                    }
+                }
                 audioManager.isSpeakerphoneOn = true
+                val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_VOICE_CALL)
+                val targetVol = (maxVol * 0.85f).toInt().coerceAtLeast(1)
+                if (audioManager.getStreamVolume(AudioManager.STREAM_VOICE_CALL) < targetVol) {
+                    audioManager.setStreamVolume(AudioManager.STREAM_VOICE_CALL, targetVol, 0)
+                }
             } else {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    audioManager.clearCommunicationDevice()
+                }
                 audioManager.isSpeakerphoneOn = false
                 audioManager.mode = AudioManager.MODE_NORMAL
             }
