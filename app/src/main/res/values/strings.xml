@@ -1,0 +1,17 @@
+<resources>
+    <string name="app_name">QuietRelay</string>
+    <string name="service_call_screening_label">QuietRelay Call Screening</string>
+    <string name="service_notification_listener_label">QuietRelay Smart Message Auto-Reply</string>
+    <string name="nav_shield">Shield</string>
+    <string name="nav_activity">Activity</string>
+    <string name="nav_simulator">Live AI</string>
+    <string name="nav_rules">Rules</string>
+    <string name="shield_active_label">SHIELD ARMED</string>
+    <string name="shield_standby_label">STANDBY</string>
+    <string name="shield_activate_cta">Activate Busy Shield</string>
+    <string name="shield_deactivate_cta">Disarm Shield</string>
+    <string name="notification_channel_urgent_name">Urgent Caller Escalations</string>
+    <string name="notification_channel_urgent_desc">High-priority alerts when AI detects an urgent call or message while you are busy</string>
+    <string name="notification_channel_activity_name">Auto-Reply Confirmations</string>
+    <string name="notification_channel_activity_desc">Silent summaries of calls screened and contextual replies sent automatically</string>
+</resources>
